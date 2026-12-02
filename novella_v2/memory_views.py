@@ -2,7 +2,7 @@
 import json
 import re
 
-from .engine import digest, need, archived_witness
+from .engine import digest, need, archived_witness, knowledge_marker
 
 NAME = "system/memory_views.json"
 
@@ -24,7 +24,7 @@ def read(engine, path, name, views):
     return project(engine._read(path, name), views.get(name))
 
 
-def compact_exact(name, old):
+def compact_exact(name, old, rows):
     """Pack generated dated entries without changing facts or dates.
     Literal evidence remains in the immutable source records/scene archive.
     Unknown or previously edited formats are not guessed at.
@@ -39,13 +39,16 @@ def compact_exact(name, old):
             need(len(lines) == 2 and lines[1].startswith("- ") and
                  " [источник: " in lines[1] and lines[1].endswith("]"),
                  "MEMORY_PATCH", "Unknown knowledge format; preserve it")
-            fact = lines[1][2:].split(" [источник: ", 1)[0]
-            need(bool(fact.strip()), "MEMORY_PATCH", "Empty fact")
-            out.append(lines[0] + " | " + fact)
+            turn = int(lines[0].split(" ", 2)[1])
+            owner = name[10:-3]
+            matches = [entry["fact"] for entry in rows.get(turn, {}).get("knowledge", [])
+                       if entry["owner"] == owner and knowledge_marker(entry["fact"], entry["source"]) == lines[1]]
+            need(len(matches) == 1, "MEMORY_EVIDENCE", "Exact archived fact required for compaction")
+            out.append(lines[0] + " | " + matches[0].strip())
         else:
             need(len(lines) == 3 and lines[1].startswith("Участники: "),
                  "MEMORY_PATCH", "Unknown timeline format; preserve it")
-            out.append(lines[0] + " | " + lines[1] + " | " + lines[2])
+            out.append(lines[0] + " [" + lines[1][len("Участники: "):] + "] " + lines[2])
     return "\n\n".join(out)
 
 
@@ -89,7 +92,7 @@ def revise(engine, path, views, patches, archived, cast):
                  "Replacement personal knowledge needs an accessible source")
         if kind == "compact":
             need(not new.strip(), "MEMORY_PATCH", "Leave new empty; server preserves exact facts")
-            new = compact_exact(name, old)
+            new = compact_exact(name, old, rows)
             replacement = "\n" + new + "\n"
             need(len(replacement) < len(needle), "MEMORY_PATCH", "Compaction must reduce length")
         elif kind == "retract":

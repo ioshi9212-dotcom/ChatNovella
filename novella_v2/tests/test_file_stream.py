@@ -102,6 +102,64 @@ class FileStreamTest(unittest.TestCase):
         self.assertTrue(self.engine.commit(self.sid, turn)["saved"])
         self.assertTrue(self.engine.commit(self.sid, turn)["saved"])
 
+    def test_bloom_false_positive_is_not_duplicate_request(self):
+        import base64
+        import json
+        from novella_v2.engine import atomic, dump, REQUEST_FILTER_BYTES
+        path = self.engine._dir(self.sid) / "system/meta.json"
+        meta = json.loads(path.read_text())
+        meta["request_filter"] = base64.b64encode(bytes([255]) * REQUEST_FILTER_BYTES).decode("ascii")
+        atomic(path, dump(meta))
+        self.assertFalse(self.start().get("already_committed_duplicate", False))
+
+    def test_timeline_compaction_preserves_dates_participants_and_events(self):
+        from novella_v2.memory_views import compact_exact
+        old = "Ход 2 · 2026-01-01\nУчастники: adrian, pov\nСостоялась встреча.\n\nХод 3 · 2026-01-02\nУчастники: silas\nСайлас нашёл ключ."
+        new = compact_exact("timeline.md", old, {})
+        self.assertLess(len(new), len(old))
+        for literal in ("Ход 2", "2026-01-01", "adrian, pov", "Состоялась встреча.",
+                        "Ход 3", "2026-01-02", "silas", "Сайлас нашёл ключ."):
+            self.assertIn(literal, new)
+
+    def test_600_consecutive_stream_turns_with_audits(self):
+        for n in range(1, 601):
+            self.req = "req-" + str(n)
+            self.text = "Ответ номер " + str(n)
+            p = self.start()
+            self.read(p)
+            p = self.select(p, ["adrian"])
+            self.read(p)
+            p = self.seal(p)
+            last = self.read(p)[-1]
+            scene = "Адриан сообщил факт номер " + str(n) + "."
+            turn = self.fixture.turn(n, self.text, scene, packet={**p, "chunk_hashes": []})
+            turn.pop("chunk_hashes")
+            turn["read_token"] = last["read_token"]
+            turn["scene_segments"] = [{"start": "", "participants": ["adrian"], "pov_access": True}]
+            if n % 10 == 0:
+                turn["knowledge"] = [{"owner": "adrian", "fact": "Сообщил факт " + str(n), "source": scene}]
+            saved = self.engine.commit(self.sid, turn)
+            self.assertEqual(saved["turn"], n)
+            if n % 15 == 0:
+                audit = self.engine.prepare(self.sid, "", [], "audit", "audit-" + str(n))
+                self.assertIn("knowledge/silas.md", [doc["file"] for doc in audit["documents"]])
+                last = self.read(audit)[-1]
+                domains = ["continuity", "state", "knowledge", "timeline", "relationships"]
+                if n % 60 == 0:
+                    domains.append("long_term")
+                self.assertTrue(self.engine.audit(
+                    self.sid, audit["version"], audit["packet_id"], None,
+                    {key: "Проверено" for key in domains}, read_token=last["read_token"])["audited"])
+        self.assertEqual(self.engine.status(self.sid)["turn"], 600)
+        self.assertEqual(len(self.engine.history(self.sid)), 600)
+        first = self.engine.history_page(self.sid, query="факт номер", limit=20)
+        self.assertEqual(len(first["matches"]), 20)
+        self.assertIsNotNone(first["next_end"])
+        second = self.engine.history_page(self.sid, end=first["next_end"], query="факт номер", limit=20)
+        self.assertEqual(len(second["matches"]), 20)
+        self.assertFalse({row["turn"] for row in first["matches"]} &
+                         {row["turn"] for row in second["matches"]})
+
     def test_gate_rejects_missing_reads_and_skin(self):
         p = self.start()
         with self.assertRaises(EngineError):

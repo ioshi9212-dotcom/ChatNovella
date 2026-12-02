@@ -93,11 +93,13 @@ def start(engine, sid, reader_text, request_id):
     with engine._locked(sid) as (path, meta):
         if _seen_request(meta, request_id):
             old, reverted = _archived_request(path, request_id)
-            need(old is not None and not reverted and old["reader_text"] == reader_text,
-                 "REQUEST_REUSED", "Request was committed or rolled back")
-            return {"already_committed_duplicate": True, "saved": True,
-                    "turn": old["turn"], "version": meta["version"],
-                    "narration": old["narration"], "request_id": request_id}
+            if old is not None:
+                need(not reverted and not meta.get("requests", {}).get(request_id, {}).get("reverted")
+                     and old["reader_text"] == reader_text,
+                     "REQUEST_REUSED", "Request was committed or rolled back")
+                return {"already_committed_duplicate": True, "saved": True,
+                        "turn": old["turn"], "version": meta["version"],
+                        "narration": old["narration"], "request_id": request_id}
         need(meta["approved"] and not meta["audit_due"], "AUDIT_GATE",
              "Approval or mandatory audit required")
         old = meta.get("packet")
