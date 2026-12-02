@@ -75,6 +75,33 @@ class FileStreamTest(unittest.TestCase):
         self.assertTrue(result["saved"])
         self.assertTrue(self.start()["already_committed_duplicate"])
 
+    def test_large_file_stream_restarts_only_missing_chunk(self):
+        from novella_v2.engine import atomic
+        path = self.engine._dir(self.sid)
+        text = "Факт о мире и дате. 🐈\n" * 31000
+        atomic(path / "timeline.md", text)
+        p = self.start()
+        indexes = [n for n, d in enumerate(p["documents"]) if d["file"] == "timeline.md"]
+        self.assertGreater(len(text), 600000)
+        first = self.engine.read_chunk(self.sid, p["packet_id"], 0)
+        received = []
+        for index in indexes[:5]:
+            received.append(self.engine.read_chunk(self.sid, p["packet_id"], index)["content"])
+        resumed = self.start()
+        self.assertEqual(resumed["packet_id"], p["packet_id"])
+        self.assertEqual(resumed["next_chunk_index"], indexes[5])
+        for row in self.read(resumed):
+            if row["file"] == "timeline.md":
+                received.append(row["content"])
+        self.assertEqual("".join(received), text)
+        p = self.select(resumed, ["adrian"])
+        self.read(p)
+        p = self.seal(p)
+        token = self.read(p)[-1]["read_token"]
+        turn = self.turn(p, token)
+        self.assertTrue(self.engine.commit(self.sid, turn)["saved"])
+        self.assertTrue(self.engine.commit(self.sid, turn)["saved"])
+
     def test_gate_rejects_missing_reads_and_skin(self):
         p = self.start()
         with self.assertRaises(EngineError):
@@ -164,7 +191,7 @@ class FileStreamTest(unittest.TestCase):
         raw = self.engine._read(folder, "knowledge/adrian.md")
         old = raw[raw.index("Ход 1 "):].rstrip("\n")
         patch = {"file": "knowledge/adrian.md", "before_sha256": digest(raw),
-                 "old": old, "new": "Ходы 1–15: ключ лежит на полке, повторные сообщения.",
+                 "old": old, "new": "",
                  "reason": "Объединены повторные сообщения об одном месте ключа.",
                  "kind": "compact", "source_turn": 1, "evidence": "ключ лежит на полке"}
         report = {key: "Проверено" for key in
@@ -176,5 +203,6 @@ class FileStreamTest(unittest.TestCase):
         from novella_v2 import memory_views
         view = memory_views.read(self.engine, folder, patch["file"], memory_views.load(self.engine, folder))
         self.assertLess(len(view), len(raw))
-        self.assertIn("Ходы 1–15", view)
+        for n in range(1, 16):
+            self.assertIn("Ключ лежит на полке, сообщение " + str(n), view)
         self.assertEqual(len(self.engine.history(self.sid)), 15)

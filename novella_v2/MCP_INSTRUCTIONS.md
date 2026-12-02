@@ -55,8 +55,9 @@ scene_context.md. Never shorten the authored Skin Builder or author cards.
    memory_compactions applies dated whole-block working-memory edits:
    {file,before_sha256,old,new,reason,kind,source_turn,evidence}. Use the
    file_sha256 in the audit manifest, same baseline per file. Preserve all
-   valid facts, dates and sources; compact duplicates only without semantic
-   loss, correct evidenced errors, retract only demonstrably false blocks.
+   valid facts, dates and sources; compact uses new="" and server packs original
+   dated blocks with exact fact text, retaining source quotations in archive.
+   Correct evidenced errors one block at a time; retract only false blocks.
    Raw records and original scenes are immutable; exact edits retained in
    audit log. No corrections and memory_compactions on same file.
 8. History search uses index pages, next_end, and mode=full for one exact

@@ -1,5 +1,6 @@
 """Audited working-memory projections; original records are never overwritten."""
 import json
+import re
 
 from .engine import digest, need, archived_witness
 
@@ -21,6 +22,31 @@ def project(raw, entry):
 
 def read(engine, path, name, views):
     return project(engine._read(path, name), views.get(name))
+
+
+def compact_exact(name, old):
+    """Pack generated dated entries without changing facts or dates.
+    Literal evidence remains in the immutable source records/scene archive.
+    Unknown or previously edited formats are not guessed at.
+    """
+    blocks = re.split(r"\n\s*\n(?=Ход \d+ · )", old.rstrip("\n"))
+    out = []
+    for block in blocks:
+        lines = block.splitlines()
+        need(bool(lines and re.fullmatch(r"Ход \d+ · .+", lines[0])),
+             "MEMORY_PATCH", "Compaction accepts only original dated blocks")
+        if name.startswith("knowledge/"):
+            need(len(lines) == 2 and lines[1].startswith("- ") and
+                 " [источник: " in lines[1] and lines[1].endswith("]"),
+                 "MEMORY_PATCH", "Unknown knowledge format; preserve it")
+            fact = lines[1][2:].split(" [источник: ", 1)[0]
+            need(bool(fact.strip()), "MEMORY_PATCH", "Empty fact")
+            out.append(lines[0] + " | " + fact)
+        else:
+            need(len(lines) == 3 and lines[1].startswith("Участники: "),
+                 "MEMORY_PATCH", "Unknown timeline format; preserve it")
+            out.append(lines[0] + " | " + lines[1] + " | " + lines[2])
+    return "\n\n".join(out)
 
 
 def revise(engine, path, views, patches, archived, cast):
@@ -61,14 +87,22 @@ def revise(engine, path, views, patches, archived, cast):
         if name.startswith("knowledge/") and kind != "retract":
             need(archived_witness(rows[turn], name[10:-3], evidence), "MEMORY_EVIDENCE",
                  "Replacement personal knowledge needs an accessible source")
-        if kind == "retract":
-            need(not new.strip(), "MEMORY_PATCH", "Retraction has no active replacement")
+        if kind == "compact":
+            need(not new.strip(), "MEMORY_PATCH", "Leave new empty; server preserves exact facts")
+            new = compact_exact(name, old)
+            replacement = "\n" + new + "\n"
+            need(len(replacement) < len(needle), "MEMORY_PATCH", "Compaction must reduce length")
+        elif kind == "retract":
+            need(not new.strip() and len(re.findall(r"(?m)^Ход(?:ы)? ", old)) == 1,
+                 "MEMORY_PATCH", "Retract one evidenced erroneous block only")
+            need(old.startswith("Ход " + str(turn) + " · "),
+                 "MEMORY_EVIDENCE", "Retraction must cite the affected turn")
             replacement = "\n"
         else:
-            need(new.startswith(("Ход ", "Ходы ")), "MEMORY_PATCH", "Keep dated nonempty replacement")
+            need(new.startswith(("Ход ", "Ходы ")) and
+                 len(re.findall(r"(?m)^Ход(?:ы)? ", old)) == 1,
+                 "MEMORY_PATCH", "Correct one dated block at a time")
             replacement = "\n" + new.rstrip("\n") + "\n"
-            if kind == "compact":
-                need(len(replacement) < len(needle), "MEMORY_PATCH", "Compaction must reduce length")
         updated = current.replace(needle, replacement, 1)
         changes[name] = updated
         views[name] = {"raw_chars": len(raw), "raw_sha256": digest(raw), "text": updated}

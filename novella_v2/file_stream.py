@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 import secrets
 import shutil
 
@@ -18,7 +19,7 @@ def chunk_path(path, packet, index):
 def verify_snapshot(path, packet):
     for index, expected in enumerate(packet["hashes"]):
         target = chunk_path(path, packet, index)
-        need(target.is_file() and digest(target.read_bytes().decode("utf-8")) == expected,
+        need(target.is_file() and sha256(target.read_bytes()).hexdigest() == expected,
              "PACKET_CHANGED", "A file-stream snapshot chunk changed")
 
 
@@ -36,14 +37,14 @@ def _append(engine, path, packet, documents, reset=False):
             packet["documents"].append({"file": name, "file_chunk": index,
                                         "file_chunks": len(parts), "file_sha256": file_hash})
             target = chunk_path(path, packet, len(packet["hashes"]) - 1)
-            if not target.is_file() or digest(target.read_bytes().decode("utf-8")) != digest(part):
+            if not target.is_file() or sha256(target.read_bytes()).hexdigest() != digest(part):
                 atomic(target, part)
     packet["sha256"] = digest(dump(packet["hashes"]))
 
 
 def check_reminder(engine, meta, packet):
     target = engine.instructions / "author_reminder.md"
-    actual = (digest(target.read_bytes().decode("utf-8"))
+    actual = (sha256(target.read_bytes()).hexdigest()
               if (meta["turn"] + 1) % 3 == 0 and target.is_file() else None)
     need(actual == packet.get("author_reminder_sha256"), "RULES_VERSION_CHANGED",
          "Author reminder changed; resume with same request ID")
