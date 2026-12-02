@@ -181,8 +181,8 @@ def rollback(sid: str, body: dict):
 @app.post("/v2/novels/{sid}/audit")
 def audit(sid: str, body: dict):
     return store.audit(sid, body["expected_version"], body["packet_id"],
-                       body["chunk_hashes"], body["report"],
-                       body.get("corrections"))
+                       body.get("chunk_hashes"), body["report"],
+                       body.get("corrections"), body.get("read_token"), body.get("memory_compactions"))
 
 
 @app.get("/v2/novels/{sid}/history")

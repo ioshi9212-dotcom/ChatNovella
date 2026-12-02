@@ -8,7 +8,7 @@ import shutil
 from .engine import (CHUNK_SIZE, LEGACY_MODE, EngineError, atomic, chunks, digest, dump,
                      need, validate_state, validate_relations, _recent_turns,
                      _seen_request, _archived_request, CHARACTER_RULE)
-from . import hooks as story_hooks, threads as open_threads
+from . import hooks as story_hooks, threads as open_threads, memory_views
 
 
 def chunk_path(path, packet, index):
@@ -56,7 +56,8 @@ def _manifest(engine, packet, meta, reused=False):
     result.pop("sha256", None)
     result["documents"] = packet["documents"]
     result["ready_to_write"] = packet["phase"] == "stream_skin" and result["all_chunks_read"]
-    if result["ready_to_write"]:
+    result["ready_to_audit"] = packet["phase"] == "stream_audit" and result["all_chunks_read"]
+    if result["ready_to_write"] or result["ready_to_audit"]:
         result["read_token"] = packet["read_token"]
     return result
 
@@ -135,7 +136,8 @@ def start(engine, sid, reader_text, request_id):
                 else open_threads.HEADER)
         story_hooks.validate_links(story_hooks.parse(ledger, cast), open_threads.parse(arcs))
         recent = _recent_turns(path, 3)
-        docs = [("rules.md", rules), ("timeline.md", engine._read(path, "timeline.md")),
+        views = memory_views.load(engine, path)
+        docs = [("rules.md", rules), ("timeline.md", memory_views.read(engine, path, "timeline.md", views)),
                 ("novel.md", novel), ("state.md", engine._read(path, "state.md")),
                 ("relationships.md", relations), ("open_threads.md", arcs), ("hooks.md", ledger)]
         docs += [(f"history/{row['turn']}.json", dump(row)) for row in recent]
@@ -184,9 +186,11 @@ def participants(engine, sid, packet_id, request_id, ids, proposals=None):
              "Read every current full-text chunk before selecting additional participants")
         p["new_characters"].update(proposed)
         docs = []
+        views = memory_views.load(engine, path)
         if first:
             for name in ("characters/pov.md", "knowledge/pov.md"):
-                text = engine._read(path, name) if (path / name).exists() else ""
+                text = (memory_views.read(engine, path, name, views) if name.startswith("knowledge/") else
+                        engine._read(path, name) if (path / name).exists() else "")
                 if name == "characters/pov.md" and "pov" in meta.get("card_hashes", {}):
                     need(digest(text) == meta["card_hashes"]["pov"], "CANON_CHANGED", "POV card changed")
                 docs.append((name, text))
@@ -199,7 +203,7 @@ def participants(engine, sid, packet_id, request_id, ids, proposals=None):
                 text = engine._read(path, card)
                 need(name not in meta.get("card_hashes", {}) or
                      digest(text) == meta["card_hashes"][name], "CANON_CHANGED", "NPC card changed")
-                docs += [(card, text), (knowledge, engine._read(path, knowledge))]
+                docs += [(card, text), (knowledge, memory_views.read(engine, path, knowledge, views))]
         p["participants"] = sorted(set(p["participants"]) | set(ids))
         p["source_signature"] = engine._source_signature(
             path, set(p["participants"]) - set(p["new_characters"]), "turn")
@@ -233,3 +237,30 @@ def seal(engine, sid, packet_id, request_id, story_plan=None):
         _append(engine, path, p, [("skin_builder.md", engine._read(engine.instructions, "skin_builder.md"))])
         atomic(path / "system/meta.json", dump(meta))
         return _manifest(engine, p, meta)
+
+
+def audit_packet(engine, path, meta, context, signature, request_id, rules_sha, audit_ids):
+    views = memory_views.load(engine, path)
+    files = context["files"]
+    docs = [("rules.md", context["rules"]["content"])]
+    for name in ("timeline.md", "novel.md", "state.md", "relationships.md", "open_threads.md", "hooks.md"):
+        text = files[name]
+        docs.append((name, memory_views.project(text, views.get(name)) if name == "timeline.md" else text))
+    for name, text in files.items():
+        if name in {n for n, _ in docs}:
+            continue
+        docs.append((name, memory_views.project(text, views.get(name)) if name.startswith("knowledge/") else text))
+    docs += [(f"history/{row['turn']}.json", dump(row)) for row in context["recent_scenes"]]
+    docs.append(("audit.json", dump({k: v for k, v in context.items() if k not in
+                                    {"rules", "files", "recent_scenes"}})))
+    p = {"id": secrets.token_hex(16), "version": meta["version"], "kind": "audit",
+         "request_id": request_id, "reader_text": context["reader_text"],
+         "participants": context["participants"], "source_signature": signature,
+         "instructions_mode": LEGACY_MODE, "file_stream": True, "phase": "stream_audit",
+         "rules_sha256": rules_sha, "skin_sha256": None, "skin_chunk_start": None,
+         "scene_review_enabled": False, "new_characters": {}, "story_plan": None,
+         "audit_story_ids": audit_ids, "hashes": [], "received": [], "offsets": [],
+         "documents": [], "read_token": secrets.token_hex(24)}
+    _append(engine, path, p, docs, reset=True)
+    atomic(path / "system/meta.json", dump({**meta, "packet": p}))
+    return _manifest(engine, p, meta)

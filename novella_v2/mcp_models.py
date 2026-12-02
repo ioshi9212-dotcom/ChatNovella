@@ -194,6 +194,17 @@ class AuditReport(Model):
     long_term: Annotated[str, Field(min_length=1)] | None = None
 
 
+class MemoryCompaction(Model):
+    file: str
+    before_sha256: Checksum
+    old: Annotated[str, Field(min_length=1, max_length=36000)]
+    new: Annotated[str, Field(max_length=36000)]
+    reason: Annotated[str, Field(min_length=8, max_length=1000)]
+    kind: Literal["compact", "correct", "retract"]
+    source_turn: Annotated[int, Field(ge=1)]
+    evidence: Annotated[str, Field(min_length=8, max_length=400)]
+
+
 class Correction(Model):
     before_sha256: Checksum
     after: str

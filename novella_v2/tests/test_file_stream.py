@@ -97,7 +97,7 @@ class FileStreamTest(unittest.TestCase):
         p = self.seal(p)
         self.read(p)
         with self.assertRaises(EngineError):
-            self.engine.commit(self.sid, self.fixture.turn(packet=p))
+            self.engine.commit(self.sid, self.turn(p, self.start().get("read_token")))
 
     def test_reopen_skin_only_and_reject_old_receipt(self):
         p = self.start()
@@ -144,3 +144,37 @@ class FileStreamTest(unittest.TestCase):
         page = self.engine.history_page(self.sid, query="спрятал")
         self.assertEqual(page["matches"][0]["turn"], 1)
         self.assertIn("спрятал ключ", self.engine.history_page(self.sid, 1, 1, mode="full")["content"])
+
+    def test_audit_all_cast_and_compaction_preserves_raw(self):
+        self.engine.file_stream_enabled = False
+        for n in range(1, 16):
+            text = "Запись " + str(n)
+            narration = "Адриан сообщает: ключ лежит на полке. " + str(n)
+            p, _ = self.fixture.packet(text)
+            fact = "Ключ лежит на полке, сообщение " + str(n)
+            turn = self.fixture.turn(n, text, narration, knowledge=[
+                {"owner": "adrian", "fact": fact, "source": "ключ лежит на полке"}], packet=p)
+            self.engine.commit(self.sid, turn)
+        self.engine.file_stream_enabled = True
+        p = self.engine.prepare(self.sid, "", [], "audit", "audit-15")
+        self.assertIn("knowledge/silas.md", [d["file"] for d in p["documents"]])
+        last = self.read(p)[-1]
+        self.assertTrue(last["ready_to_audit"])
+        folder = self.engine._dir(self.sid)
+        raw = self.engine._read(folder, "knowledge/adrian.md")
+        old = raw[raw.index("Ход 1 "):].rstrip("\n")
+        patch = {"file": "knowledge/adrian.md", "before_sha256": digest(raw),
+                 "old": old, "new": "Ходы 1–15: ключ лежит на полке, повторные сообщения.",
+                 "reason": "Объединены повторные сообщения об одном месте ключа.",
+                 "kind": "compact", "source_turn": 1, "evidence": "ключ лежит на полке"}
+        report = {key: "Проверено" for key in
+                  ("continuity", "state", "knowledge", "timeline", "relationships")}
+        result = self.engine.audit(self.sid, p["version"], p["packet_id"], None,
+                                   report, read_token=last["read_token"], memory_compactions=[patch])
+        self.assertTrue(result["audited"])
+        self.assertEqual(self.engine._read(folder, "knowledge/adrian.md"), raw)
+        from novella_v2 import memory_views
+        view = memory_views.read(self.engine, folder, patch["file"], memory_views.load(self.engine, folder))
+        self.assertLess(len(view), len(raw))
+        self.assertIn("Ходы 1–15", view)
+        self.assertEqual(len(self.engine.history(self.sid)), 15)

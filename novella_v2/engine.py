@@ -171,7 +171,7 @@ def remove_character_file(path: Path, name: str) -> None:
 
 def safe_rel(name: str) -> bool:
     return (name in {"state.md", "relationships.md", "timeline.md", "history.jsonl",
-                     "system/audit.jsonl", "novel.md", "open_threads.md", "hooks.md"}
+                     "system/audit.jsonl", "system/memory_views.json", "novel.md", "open_threads.md", "hooks.md"}
             or bool(re.fullmatch(r"(?:characters|knowledge)/[a-z][a-z0-9_]{1,49}\.md", name)))
 
 
@@ -807,6 +807,8 @@ class Engine:
     @staticmethod
     def _source_signature(path: Path, relevant: set[str], kind: str) -> list[list]:
         names = ["novel.md", "state.md", "relationships.md", "timeline.md"]
+        if (path / "system/memory_views.json").exists():
+            names.append("system/memory_views.json")
         if (path / "open_threads.md").exists():
             names.append("open_threads.md")
         if (path / "hooks.md").exists():
@@ -821,6 +823,17 @@ class Engine:
         # Instruction snapshots have separate version hashes in the packet.
         sources = [path / name for name in names]
         return [[str(p), sha256(p.read_bytes()).hexdigest()] for p in sources]
+
+    def _packet_available(self, path: Path, packet: dict) -> bool:
+        if packet.get("file_stream"):
+            from .file_stream import verify_snapshot
+            try:
+                verify_snapshot(path, packet)
+                return True
+            except (EngineError, OSError, UnicodeError):
+                return False
+        return ((path / "system/packet.json").is_file() and
+                packet.get("packet_stamp") == self._packet_stamp(path))
 
     @staticmethod
     def _packet_stamp(path: Path) -> str:
@@ -1162,11 +1175,13 @@ class Engine:
                  pending.get("skin_sha256") == skin_sha and
                  pending.get("author_reminder_sha256") == reminder_sha and
                  pending.get("scene_review_enabled") == self.scene_review_enabled and
-                (path / "system/packet.json").is_file() and
-                pending.get("packet_stamp") == self._packet_stamp(path) and
+                self._packet_available(path, pending) and
                 (pending.get("phase") != "director" or
                  ((path / "system/scene_context.md").is_file() and
                   digest(self._read(path, "system/scene_context.md")) == pending.get("scene_context_sha256")))):
+                if pending.get("file_stream"):
+                    from .file_stream import _manifest
+                    return _manifest(self, pending, meta, True)
                 return self._manifest(pending, meta["audit_due"], reused=True)
             if kind == "canon":
                 files = {"original.txt": self._read(path, "original.txt"),
@@ -1281,6 +1296,9 @@ class Engine:
             if reminder is not None and not collect:
                 # A literary reminder, not a review gate; Skin Builder remains last.
                 context["author_reminder"] = reminder
+            if kind == "audit" and self.file_stream_enabled:
+                from .file_stream import audit_packet
+                return audit_packet(self, path, meta, context, signature, request_id, rules_sha, audit_ids)
             payload = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
             skin_chunk_start = None
             if skin is not None and not collect:
@@ -1368,9 +1386,10 @@ class Engine:
                 atomic(path / "system/meta.json", dump(meta))
             unread = [i for i in range(len(packet["hashes"]))
                       if i not in packet["received"]]
-            ready = bool(packet.get("file_stream") and packet.get("phase") == "stream_skin" and not unread)
+            ready = bool(packet.get("file_stream") and packet.get("phase") in ("stream_skin", "stream_audit") and not unread)
             return {"index": index, "content": fragment,
                      **({"read_token": packet["read_token"]} if ready else {}),
+                     "ready_to_audit": bool(ready and packet["kind"] == "audit"),
                      **(packet["documents"][index] if packet.get("file_stream") else {}),
                      "ready_to_write": bool(packet.get("file_stream") and
                          packet.get("phase") == "stream_skin" and not unread),
@@ -1391,13 +1410,13 @@ class Engine:
              "PACKET_EXPIRED", "Use the current prepared context")
         need(p.get("instructions_mode") in (LEGACY_MODE, CONTEXT_MODE),
              "PACKET_EXPIRED", "Prepare fresh context in the new reading order")
-        need(not p.get("file_stream") or p.get("phase") == "stream_skin",
+        need(not p.get("file_stream") or p.get("phase") == ("stream_audit" if kind == "audit" else "stream_skin"),
              "STREAM_PHASE", "Read final Skin Builder before saving")
         if p.get("file_stream"):
             need(read_token == p.get("read_token") and bool(read_token),
                  "STREAM_RECEIPT", "Use current read_token from the final full-text chunk")
         else:
-            need(hashes == p["hashes"], "PACKET_INCOMPLETE", "Legacy chunk hashes differ")
+            need(hashes == p["hashes"], "PACKET_INCOMPLETE", "Read and verify all legacy chunk hashes")
         need(set(p["received"]) == set(range(len(p["hashes"]))),
              "PACKET_INCOMPLETE", "Read and verify all 36000-character chunks")
         return p
@@ -2033,12 +2052,17 @@ class Engine:
 
     def audit(self, sid: str, expected_version: int, packet_id: str,
               chunk_hashes: list[str], report: dict[str, str],
-              corrections: dict[str, dict] | None = None) -> dict:
+              corrections: dict[str, dict] | None = None, read_token: str | None = None,
+              memory_compactions: list[dict] | None = None) -> dict:
         with self._locked(sid) as (path, meta):
             self._version(meta, expected_version)
-            packet = self._receipt(meta, packet_id, chunk_hashes, "audit")
-            need(packet.get("packet_stamp") == self._packet_stamp(path),
-                 "PACKET_CHANGED", "Prepared audit context bytes changed")
+            packet = self._receipt(meta, packet_id, chunk_hashes, "audit", read_token)
+            if packet.get("file_stream"):
+                from .file_stream import verify_snapshot
+                verify_snapshot(path, packet)
+            else:
+                need(packet.get("packet_stamp") == self._packet_stamp(path),
+                     "PACKET_CHANGED", "Prepared audit context bytes changed")
             need(meta["audit_due"] in (15, 60), "AUDIT_NOT_DUE", "No audit due")
             need(digest(self._read(self.instructions, "rules.md")) == packet.get("rules_sha256"),
                  "RULES_VERSION_CHANGED", "Rules changed; prepare and read the fresh audit packet")
@@ -2084,6 +2108,17 @@ class Engine:
             trail: list[dict] = []
             cast = self._cast(path)
             archived = self._active(path)
+            memory_trail = []
+            if memory_compactions:
+                from . import memory_views
+                need(packet.get("file_stream") and isinstance(memory_compactions, list),
+                     "MEMORY_PATCH", "Use file-stream audit for memory compaction")
+                need(not any(isinstance(row, dict) and row.get("file") in corrections
+                             for row in memory_compactions), "MEMORY_PATCH",
+                     "Do not combine raw correction and working-memory edit on the same file")
+                views, memory_trail = memory_views.revise(
+                    self, path, memory_views.load(self, path), memory_compactions, archived, cast)
+                changes[memory_views.NAME] = dump(views)
             if meta.get("relationship_file_hash"):
                 need(digest(self._read(path, "relationships.md")) ==
                      meta["relationship_file_hash"],
@@ -2228,7 +2263,7 @@ class Engine:
                          "AUDIT_MISSING_HOOK", "A backfilled story hook disappeared")
             changes["system/audit.jsonl"] = audit_log + dump(
                 {"turn": meta["turn"], "level": meta["audit_due"],
-                 "report": report, "corrections": trail}) + "\n"
+                 "report": report, "corrections": trail, "memory_compactions": memory_trail}) + "\n"
             new = {**meta, "version": meta["version"] + 1, "audit_due": 0,
                    "hook_file_hash": digest(hook_ledger),
                    "first_seen": self._first_seen_from_archive(archived),
@@ -2242,6 +2277,7 @@ class Engine:
                 new["first_seen"], audited_state["datetime"])
             return {"audited": True, "turn": meta["turn"],
                     "version": new["version"], "corrections": len(trail),
+                    "memory_compactions": len(memory_trail),
                     "plot_findings": {
                         "overdue": findings["author_deadlines_overdue"],
                         "stale": findings["stale_hooks"],

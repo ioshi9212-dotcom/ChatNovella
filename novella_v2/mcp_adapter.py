@@ -23,7 +23,7 @@ from . import file_stream
 from .hooks import HookProblem
 from .threads import ThreadProblem
 from .mcp_models import (
-    AnchorBlock, AuditReport, Checksum, Correction, HistoricalArc, HistoricalHook, StoryPlan, NewCharacterProposal,
+    AnchorBlock, AuditReport, Checksum, Correction, MemoryCompaction, HistoricalArc, HistoricalHook, StoryPlan, NewCharacterProposal,
     RangeBlock, Relationships,
     RequestId, ReviewCheck, RuleCheck, SessionId, State, Turn, Version,
 )
@@ -277,14 +277,16 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
     @server.tool(annotations=write)
     async def finish_v2_audit(
         session_id: SessionId, expected_version: Version, packet_id: str,
-        chunk_hashes: list[Checksum], report: AuditReport,
-        corrections: dict[str, Correction] | None = None,
+        report: AuditReport, chunk_hashes: list[Checksum] | None = None,
+        corrections: dict[str, Correction] | None = None, read_token: str | None = None,
+        memory_compactions: list[MemoryCompaction] | None = None,
     ) -> dict[str, Any]:
         """Finish required 15/60 audit after all verified chunks. Corrections require file hashes/reasons and witnessed evidence; never rewrite original/history or relationship rules."""
         return await call(
             "audit", session_id, expected_version, packet_id, chunk_hashes,
             report.model_dump(exclude_none=True),
             {k: v.model_dump(exclude_none=True) for k, v in (corrections or {}).items()},
+            read_token, [v.model_dump() for v in (memory_compactions or [])],
         )
 
     @server.tool(annotations=read)
