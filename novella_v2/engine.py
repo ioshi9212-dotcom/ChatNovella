@@ -1067,7 +1067,7 @@ class Engine:
             elif kind == "audit":
                 for row in _recent_turns(path, 15):
                     relevant.update(row.get("participants", []))
-                if meta["audit_due"] == 60:
+                if meta["audit_due"] in (15, 60):
                     relevant = cast
             need(relevant <= cast | set(proposals), "UNKNOWN_CHARACTER", "Character not registered in novel or prepared as a proposal")
             need(set(proposals) <= relevant, "CHARACTER_PROPOSALS", "New NPC proposals must be prepared participants")
@@ -1312,6 +1312,9 @@ class Engine:
             unread = [i for i in range(len(packet["hashes"]))
                       if i not in packet["received"]]
             return {"index": index, "content": fragment,
+                     **(packet["documents"][index] if packet.get("file_stream") else {}),
+                     "ready_to_write": bool(packet.get("file_stream") and
+                         packet.get("phase") == "stream_skin" and not unread),
                      "phase": ("skin_builder" if packet.get("skin_chunk_start") is not None
                                and index >= packet["skin_chunk_start"] else packet.get("phase", "context")),
                     "sha256": packet["hashes"][index],
@@ -1328,6 +1331,8 @@ class Engine:
              "PACKET_EXPIRED", "Use the current prepared context")
         need(p.get("instructions_mode") in (LEGACY_MODE, CONTEXT_MODE),
              "PACKET_EXPIRED", "Prepare fresh context in the new reading order")
+        need(not p.get("file_stream") or p.get("phase") == "stream_skin",
+             "STREAM_PHASE", "Read final Skin Builder before saving")
         need(hashes == p["hashes"] and
              set(p["received"]) == set(range(len(p["hashes"]))),
              "PACKET_INCOMPLETE", "Read and verify all 36000-character chunks")
