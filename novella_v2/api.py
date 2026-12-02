@@ -8,11 +8,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .engine import Engine, EngineError
+from . import file_stream
 from .mcp_adapter import build_mcp
 
 # Experimental branch: two stages by default for the running API.
 # Direct Engine fixtures and explicit legacy deployments retain their old mode.
-context_mode = os.getenv("CHATNOVELLA_V2_SCENE_CONTEXT", "1").strip().lower()
+context_mode = os.getenv("CHATNOVELLA_V2_SCENE_CONTEXT", "0").strip().lower()
 if context_mode not in {"0", "1", "false", "true", "off", "on"}:
     raise ValueError("CHATNOVELLA_V2_SCENE_CONTEXT must be 0 or 1")
 store = Engine(os.getenv("CHATNOVELLA_V2_DATA_DIR", "./.novella_v2_data"),
@@ -110,6 +111,22 @@ def director(sid: str):
 def hooks_backfill(sid: str, body: dict):
     return store.backfill_hooks(
         sid, body["expected_version"], body["additions"], body.get("arc_repairs"))
+
+
+@app.post("/v2/novels/{sid}/file-turn/start")
+def start_file_turn(sid: str, body: dict):
+    return file_stream.start(store, sid, body["reader_text"], body["request_id"])
+
+
+@app.post("/v2/novels/{sid}/file-turn/participants")
+def select_file_participants(sid: str, body: dict):
+    return file_stream.participants(store, sid, body["packet_id"], body["request_id"],
+                                    body["participants"], body.get("new_characters"))
+
+
+@app.post("/v2/novels/{sid}/file-turn/seal")
+def seal_file_turn(sid: str, body: dict):
+    return file_stream.seal(store, sid, body["packet_id"], body["request_id"], body.get("story_plan"))
 
 
 @app.post("/v2/novels/{sid}/prepare")
