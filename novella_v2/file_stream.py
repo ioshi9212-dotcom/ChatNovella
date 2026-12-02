@@ -120,7 +120,7 @@ def start(engine, sid, reader_text, request_id):
         state = json.loads(engine._read(path, "state.md"))
         validate_state(state, cast, meta["turn"])
         need(state["location"] != "НЕ ЗАДАНА", "OPENING_MISSING", "Set opening")
-        rules = engine._read(engine.instructions, "rules.md")
+        rules = engine._rules()
         skin = engine._read(engine.instructions, "skin_builder.md")
         novel = engine._read(path, "novel.md")
         relations = engine._read(path, "relationships.md")

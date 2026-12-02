@@ -46,7 +46,7 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
         origins += ["https://" + host]
     server = FastMCP(
         "ChatNovella V2",
-        instructions=Path(__file__).with_name("MCP_INSTRUCTIONS.md").read_text(encoding="utf-8"),
+        instructions=Path(__file__).with_name("MCP_INSTRUCTIONS.md" if engine().file_stream_enabled else "MCP_INSTRUCTIONS_LEGACY.md").read_text(encoding="utf-8"),
         stateless_http=True, json_response=True,
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,

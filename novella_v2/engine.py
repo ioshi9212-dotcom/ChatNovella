@@ -466,16 +466,21 @@ class Engine:
         # read_text() normalizes CRLF: original author bytes must remain literal.
         return (path / name).read_bytes().decode("utf-8")
 
+    def _rules(self) -> str:
+        name = "rules_legacy.md" if not self.file_stream_enabled and (self.instructions / "rules_legacy.md").is_file() else "rules.md"
+        return self._read(self.instructions, name)
+
     def load_instructions(self, rules_only: bool = False) -> dict:
         """Full instruction texts for explicit inspection, or rules-only bootstrap.
 
         This does not persist ChatGPT's chat memory. The client retains the
         returned text in its current conversation context.
         """
-        rules = self._read(self.instructions, "rules.md")
+        rules = self._rules()
         if rules_only:
             return {"rules": {"content": rules, "sha256": digest(rules), "chars": len(rules)},
-                    "refresh_policy": CONTEXT_MODE if self.scene_context_enabled else LEGACY_MODE,
+                    "refresh_policy": "file_stream" if self.file_stream_enabled else CONTEXT_MODE if self.scene_context_enabled else LEGACY_MODE,
+                    **({"file_stream_enabled": True} if self.file_stream_enabled else {}),
                     "scene_context_enabled": self.scene_context_enabled,
                     "scene_review_enabled": self.scene_review_enabled}
         skin = self._read(self.instructions, "skin_builder.md")
@@ -485,7 +490,8 @@ class Engine:
                       "chars": len(rules)},
             "skin_builder": {"content": skin, "sha256": digest(skin),
                              "chars": len(skin), "empty": not bool(skin.strip())},
-            "refresh_policy": CONTEXT_MODE if self.scene_context_enabled else LEGACY_MODE,
+            "refresh_policy": "file_stream" if self.file_stream_enabled else CONTEXT_MODE if self.scene_context_enabled else LEGACY_MODE,
+                    **({"file_stream_enabled": True} if self.file_stream_enabled else {}),
             "scene_context_enabled": self.scene_context_enabled,
             **({"scene_builder": {"content": builder, "sha256": digest(builder), "chars": len(builder)}}
                if self.scene_context_enabled else {}),
@@ -499,6 +505,7 @@ class Engine:
             "rules_sha256": data["rules"]["sha256"],
             "skin_builder_sha256": data["skin_builder"]["sha256"],
             "skin_builder_empty": data["skin_builder"]["empty"],
+            **({"file_stream_enabled": True} if self.file_stream_enabled else {}),
             "scene_context_enabled": self.scene_context_enabled,
             **({"scene_builder_sha256": data["scene_builder"]["sha256"]}
                if self.scene_context_enabled else {}),
@@ -1139,7 +1146,7 @@ class Engine:
             builder = self._read(self.instructions, "scene_builder.md") if collect else None
             builder_sha = digest(builder) if builder is not None else None
             need(not collect or bool(builder.strip()), "SCENE_BUILDER_EMPTY", "Collector instruction must not be empty")
-            rules = self._read(self.instructions, "rules.md")
+            rules = self._rules()
             skin = self._read(self.instructions, "skin_builder.md") if kind == "turn" else None
             rules_sha = digest(rules)
             skin_sha = digest(skin) if skin is not None else None
@@ -1483,7 +1490,7 @@ class Engine:
         need(packet.get("source_signature") ==
              self._source_signature(path, self._cast(path), "turn"),
              "SOURCE_CHANGED", "A source changed; prepare a fresh collector packet")
-        need(digest(self._read(self.instructions, "rules.md")) == packet.get("rules_sha256"),
+        need(digest(self._rules()) == packet.get("rules_sha256"),
              "RULES_VERSION_CHANGED", "Rules changed; prepare fresh context")
         need(digest(self._read(self.instructions, "scene_builder.md")) == packet.get("scene_builder_sha256"),
              "SCENE_BUILDER_VERSION_CHANGED", "Scene Builder changed; prepare fresh context")
@@ -1674,7 +1681,7 @@ class Engine:
             actual_sha = digest(skin)
             need(skin_sha256 == actual_sha == packet.get("skin_sha256"), "SKIN_VERSION_CHANGED",
                  "Refresh the active Skin Builder: prepare and read the fresh packet")
-            need(digest(self._read(self.instructions, "rules.md")) == packet.get("rules_sha256"),
+            need(digest(self._rules()) == packet.get("rules_sha256"),
                  "RULES_VERSION_CHANGED", "Rules changed; prepare and read the fresh packet")
             sections = scene_preflight.review_sections(skin)
             problems = (scene_preflight.layout_errors(skin, narration, meta["turn"] + 1)
@@ -1754,7 +1761,7 @@ class Engine:
             skin = self._read(self.instructions, "skin_builder.md")
             need(digest(skin) == packet.get("skin_sha256"), "SKIN_VERSION_CHANGED",
                  "Refresh the active Skin Builder: prepare and read the fresh packet")
-            need(digest(self._read(self.instructions, "rules.md")) == packet.get("rules_sha256"),
+            need(digest(self._rules()) == packet.get("rules_sha256"),
                  "RULES_VERSION_CHANGED", "Rules changed; prepare and read the fresh packet")
             need(packet.get("scene_review_enabled") == self.scene_review_enabled,
                  "REVIEW_MODE_CHANGED", "Prepare fresh context for the current review mode")
@@ -1916,7 +1923,7 @@ class Engine:
                 need(isinstance(source, str) and 3 <= len(source) <= 400,
                      "KNOWLEDGE_SOURCE", f"Knowledge source for {owner} must be 3–400 characters")
                 need(witness_source(data["narration"], segments, owner, source), "KNOWLEDGE_SOURCE",
-                     f"Knowledge source for {owner} must be in an episode accessible to that character")
+                     f"Knowledge source for {owner} must be an exact excerpt in an episode accessible to that character")
                 filename = "knowledge/" + owner + ".md"
                 current = files.get(filename)
                 if current is None:
@@ -2064,7 +2071,7 @@ class Engine:
                 need(packet.get("packet_stamp") == self._packet_stamp(path),
                      "PACKET_CHANGED", "Prepared audit context bytes changed")
             need(meta["audit_due"] in (15, 60), "AUDIT_NOT_DUE", "No audit due")
-            need(digest(self._read(self.instructions, "rules.md")) == packet.get("rules_sha256"),
+            need(digest(self._rules()) == packet.get("rules_sha256"),
                  "RULES_VERSION_CHANGED", "Rules changed; prepare and read the fresh audit packet")
             required = {"continuity", "state", "knowledge", "timeline", "relationships"}
             if meta["audit_due"] == 60:
