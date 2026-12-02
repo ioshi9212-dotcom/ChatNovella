@@ -8,15 +8,19 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .engine import Engine, EngineError
+from . import file_stream
 from .mcp_adapter import build_mcp
 
-# Experimental branch: two stages by default for the running API.
-# Direct Engine fixtures and explicit legacy deployments retain their old mode.
-context_mode = os.getenv("CHATNOVELLA_V2_SCENE_CONTEXT", "1").strip().lower()
+# File stream is the default in this branch; explicit legacy/collector modes remain for rollback.
+context_mode = os.getenv("CHATNOVELLA_V2_SCENE_CONTEXT", "0").strip().lower()
 if context_mode not in {"0", "1", "false", "true", "off", "on"}:
     raise ValueError("CHATNOVELLA_V2_SCENE_CONTEXT must be 0 or 1")
+stream_mode = os.getenv("CHATNOVELLA_V2_FILE_STREAM", "0" if context_mode in {"1", "true", "on"} else "1").strip().lower()
+if stream_mode not in {"0", "1", "false", "true", "off", "on"}:
+    raise ValueError("CHATNOVELLA_V2_FILE_STREAM must be 0 or 1")
 store = Engine(os.getenv("CHATNOVELLA_V2_DATA_DIR", "./.novella_v2_data"),
-               scene_context_enabled=context_mode in {"1", "true", "on"})
+               scene_context_enabled=context_mode in {"1", "true", "on"},
+               file_stream_enabled=stream_mode in {"1", "true", "on"})
 mcp = build_mcp(lambda: store)
 mcp_app = mcp.streamable_http_app()
 
@@ -112,6 +116,22 @@ def hooks_backfill(sid: str, body: dict):
         sid, body["expected_version"], body["additions"], body.get("arc_repairs"))
 
 
+@app.post("/v2/novels/{sid}/file-turn/start")
+def start_file_turn(sid: str, body: dict):
+    return file_stream.start(store, sid, body["reader_text"], body["request_id"])
+
+
+@app.post("/v2/novels/{sid}/file-turn/participants")
+def select_file_participants(sid: str, body: dict):
+    return file_stream.participants(store, sid, body["packet_id"], body["request_id"],
+                                    body["participants"], body.get("new_characters"))
+
+
+@app.post("/v2/novels/{sid}/file-turn/seal")
+def seal_file_turn(sid: str, body: dict):
+    return file_stream.seal(store, sid, body["packet_id"], body["request_id"], body.get("story_plan"))
+
+
 @app.post("/v2/novels/{sid}/prepare")
 def prepare(sid: str, body: dict):
     return store.prepare(sid, reader_text=body.get("reader_text", ""),
@@ -161,12 +181,15 @@ def rollback(sid: str, body: dict):
 @app.post("/v2/novels/{sid}/audit")
 def audit(sid: str, body: dict):
     return store.audit(sid, body["expected_version"], body["packet_id"],
-                       body["chunk_hashes"], body["report"],
-                       body.get("corrections"))
+                       body.get("chunk_hashes"), body["report"],
+                       body.get("corrections"), body.get("read_token"), body.get("memory_compactions"))
 
 
 @app.get("/v2/novels/{sid}/history")
-def history(sid: str, start: int = 1, end: int | None = None, query: str = ""):
+def history(sid: str, start: int = 1, end: int | None = None, query: str = "",
+            limit: int = 30, mode: str = "index", offset: int = 0):
+    if store.file_stream_enabled:
+        return store.history_page(sid, start, end, query, limit, mode, offset)
     return {"scenes": store.history(sid, start=start, end=end, query=query)}
 
 

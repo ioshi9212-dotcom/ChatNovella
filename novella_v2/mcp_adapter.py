@@ -19,10 +19,11 @@ from mcp.types import ToolAnnotations
 from starlette.concurrency import run_in_threadpool
 
 from .engine import Engine, EngineError
+from . import file_stream
 from .hooks import HookProblem
 from .threads import ThreadProblem
 from .mcp_models import (
-    AnchorBlock, AuditReport, Checksum, Correction, HistoricalArc, HistoricalHook, StoryPlan, NewCharacterProposal,
+    AnchorBlock, AuditReport, Checksum, Correction, MemoryCompaction, HistoricalArc, HistoricalHook, StoryPlan, NewCharacterProposal,
     RangeBlock, Relationships,
     RequestId, ReviewCheck, RuleCheck, SessionId, State, Turn, Version,
 )
@@ -45,7 +46,7 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
         origins += ["https://" + host]
     server = FastMCP(
         "ChatNovella V2",
-        instructions=Path(__file__).with_name("MCP_INSTRUCTIONS.md").read_text(encoding="utf-8"),
+        instructions=Path(__file__).with_name("MCP_INSTRUCTIONS.md" if engine().file_stream_enabled else "MCP_INSTRUCTIONS_LEGACY.md").read_text(encoding="utf-8"),
         stateless_http=True, json_response=True,
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
@@ -154,13 +155,58 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
                           [a.model_dump() for a in (arc_repairs or [])])
 
     @server.tool(annotations=repeat)
+    async def start_v2_file_turn(session_id: SessionId, reader_text: str,
+                                 request_id: RequestId) -> dict[str, Any]:
+        """Normal experimental turn: start Rules, timeline, original world files and director data.
+        Read one or two complete chunk contents per execution. Never use hash-only.
+        Reuse the request ID to resume or recover an already committed turn."""
+        try:
+            return await run_in_threadpool(file_stream.start, engine(), session_id, reader_text, request_id)
+        except EngineError as exc:
+            raise ToolError(f"{exc.code}: {exc}") from None
+        except (HookProblem, ThreadProblem, ValueError, TypeError, KeyError) as exc:
+            raise ToolError(f"INVALID_VALUE: {exc}") from None
+
+    @server.tool(annotations=repeat)
+    async def select_v2_file_participants(
+        session_id: SessionId, packet_id: str, request_id: RequestId,
+        participants: list[str], new_characters: list[NewCharacterProposal] | None = None,
+    ) -> dict[str, Any]:
+        """After full world reading, select possible participants of the NEW scene.
+        Read POV plus complete cards and knowledge. Add other NPCs with this same tool;
+        only new files are appended. After sealing, adding a new NPC invalidates only the artistic tail; seal again. Empty list is valid for POV alone."""
+        try:
+            return await run_in_threadpool(file_stream.participants, engine(), session_id,
+                packet_id, request_id, participants,
+                [row.model_dump() for row in new_characters] if new_characters is not None else None)
+        except EngineError as exc:
+            raise ToolError(f"{exc.code}: {exc}") from None
+        except (HookProblem, ThreadProblem, ValueError, TypeError, KeyError) as exc:
+            raise ToolError(f"INVALID_VALUE: {exc}") from None
+
+    @server.tool(annotations=repeat)
+    async def seal_v2_file_turn(
+        session_id: SessionId, packet_id: str, request_id: RequestId,
+        story_plan: StoryPlan | None = None,
+    ) -> dict[str, Any]:
+        """After full participant reading, append Skin Builder last.
+        Read every remaining full-text chunk. Write only when ready_to_write=true. Save using read_token, not chunk_hashes."""
+        try:
+            return await run_in_threadpool(file_stream.seal, engine(), session_id, packet_id,
+                request_id, story_plan.model_dump() if story_plan is not None else None)
+        except EngineError as exc:
+            raise ToolError(f"{exc.code}: {exc}") from None
+        except (HookProblem, ThreadProblem, ValueError, TypeError, KeyError) as exc:
+            raise ToolError(f"INVALID_VALUE: {exc}") from None
+
+    @server.tool(annotations=repeat)
     async def prepare_v2_context(
         session_id: SessionId, reader_text: str, participants: list[str],
         kind: Literal["turn", "audit", "canon"], request_id: RequestId,
         story_plan: StoryPlan | None = None,
         new_characters: list[NewCharacterProposal] | None = None,
     ) -> dict[str, Any]:
-        """Call director brief first. With scene_context_enabled=true, use participants=[]
+        """Legacy/canon/audit only in the experimental file-stream workflow. Normal turns use start_v2_file_turn. With scene_context_enabled=true, use participants=[]
         and defer story_plan and new_characters until collection is complete. Read all
         collector chunks, then submit_v2_scene_context; no prose yet. On retries keep
         exact request_id/input. A reused director packet already contains the completed
@@ -172,7 +218,7 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
 
     @server.tool(annotations=repeat)
     async def read_v2_chunk(session_id: SessionId, packet_id: str, index: int) -> dict[str, Any]:
-        """Read next unread chunk in order; verify hashes. Collector phase contains raw
+        """Read next unread chunk in order. In file-stream mode expose FULL content to the model, never hash-only; ready_to_write is the final gate. Collector phase contains raw
         facts and scene_builder only: after all_chunks_read submit the compiled context.
         Director phase returns the compilation and full Skin Builder; write only after
         all director chunks have been read. Audit/canon are unchanged."""
@@ -231,21 +277,28 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
     @server.tool(annotations=write)
     async def finish_v2_audit(
         session_id: SessionId, expected_version: Version, packet_id: str,
-        chunk_hashes: list[Checksum], report: AuditReport,
-        corrections: dict[str, Correction] | None = None,
+        report: AuditReport, chunk_hashes: list[Checksum] | None = None,
+        corrections: dict[str, Correction] | None = None, read_token: str | None = None,
+        memory_compactions: list[MemoryCompaction] | None = None,
     ) -> dict[str, Any]:
         """Finish required 15/60 audit after all verified chunks. Corrections require file hashes/reasons and witnessed evidence; never rewrite original/history or relationship rules."""
         return await call(
             "audit", session_id, expected_version, packet_id, chunk_hashes,
             report.model_dump(exclude_none=True),
             {k: v.model_dump(exclude_none=True) for k, v in (corrections or {}).items()},
+            read_token, [v.model_dump() for v in (memory_compactions or [])],
         )
 
     @server.tool(annotations=read)
     async def search_v2_history(
         session_id: SessionId, start: int = 1, end: int | None = None, query: str = "",
+        limit: int = 30, mode: Literal["index", "full"] = "index", offset: int = 0,
     ) -> dict[str, Any]:
-        """Read/search complete active saved V2 scenes by turn or exact text."""
+        """File-stream: bounded exact-text search returns turn IDs; paginate with next_end.
+        To read one complete archived turn set start=end=turn, mode=full and follow next_offset.
+        Legacy mode retains original response."""
+        if engine().file_stream_enabled:
+            return await call("history_page", session_id, start, end, query, limit, mode, offset)
         return {"scenes": await call("history", session_id, start, end, query)}
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))

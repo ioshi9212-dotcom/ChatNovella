@@ -21,6 +21,7 @@ TOOLS = {
     "get_v2_status", "approve_v2_canon", "set_v2_opening", "add_v2_character",
     "get_v2_director_brief", "backfill_v2_hooks",
     "get_v2_review_manifest",
+    "start_v2_file_turn", "select_v2_file_participants", "seal_v2_file_turn",
     "prepare_v2_context", "read_v2_chunk", "submit_v2_scene_context", "review_v2_scene",
     "save_v2_turn", "finish_v2_audit",
     "search_v2_history", "rollback_v2_turn",
@@ -161,6 +162,44 @@ class TestV2MCP(unittest.TestCase):
                                     "status": "active", "note": "Обнаружен тайник ключа",
                                     "source": "Ключ спрятан в красной книге"}]}
 
+    def test_file_stream_mcp_roundtrip(self):
+        sid = self.start()
+        self.engine.file_stream_enabled = True
+        self.engine.scene_review_enabled = False
+        self.engine.scene_context_enabled = False
+        reader = "Шепчу Адриану, где спрятан ключ."
+        req = "mcp-turn-1"
+        p = self.tool("start_v2_file_turn", session_id=sid, reader_text=reader, request_id=req)
+        def consume(packet):
+            last = None
+            for index in packet["unread_chunk_indices"]:
+                last = self.tool("read_v2_chunk", session_id=sid, packet_id=packet["packet_id"], index=index)
+                self.assertLessEqual(len(last["content"]), 36000)
+                self.assertNotIn("sha256", last)
+            return last
+        consume(p)
+        p = self.tool("select_v2_file_participants", session_id=sid, packet_id=p["packet_id"],
+                      request_id=req, participants=["adrian"])
+        consume(p)
+        # The fixture may have author-supported arc priority records.
+        brief = self.engine.director_brief(sid)
+        plan = {"focus_ids": [], "direction": "Продолжить разговор",
+                "world": "Текущая сцена", "deferred": "Остальные линии ждут",
+                "priority": {key: "Учесть без принуждения"
+                             for key in brief.get("plan_priority_ids", [])}}
+        p = self.tool("seal_v2_file_turn", session_id=sid, packet_id=p["packet_id"],
+                      request_id=req, story_plan=plan)
+        last = consume(p)
+        self.assertTrue(last["ready_to_write"])
+        turn = self.body({**p, "chunk_hashes": []})
+        turn.pop("chunk_hashes")
+        turn["read_token"] = last["read_token"]
+        turn["scene_segments"] = [{"start": "", "participants": ["adrian"], "pov_access": True}]
+        turn["events"][0]["source"] = "Ключ спрятан в красной книге"
+        saved = self.tool("save_v2_turn", session_id=sid, turn=turn)
+        self.assertTrue(saved["saved"])
+        self.assertEqual(self.tool("save_v2_turn", session_id=sid, turn=turn)["turn"], 1)
+
     def test_two_role_mcp_roundtrip(self):
         from novella_v2.tests.test_scene_context import compilation
         self.engine.scene_context_enabled = True
@@ -202,7 +241,8 @@ class TestV2MCP(unittest.TestCase):
         init = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                       "clientInfo": {"name": "V2 acceptance", "version": "1.0"}})
         self.assertEqual(init["serverInfo"]["name"], "ChatNovella V2")
-        self.assertIn("rules_only=true", init["instructions"])
+        self.assertIn("start_v2_file_turn", init["instructions"])
+        self.assertNotIn("call get_v2_director_brief", init["instructions"])
         tools = self.rpc("tools/list")["tools"]
         self.assertEqual({t["name"] for t in tools}, TOOLS)
         turn = next(t for t in tools if t["name"] == "save_v2_turn")["inputSchema"]

@@ -113,6 +113,13 @@ class Knowledge(Model):
 class Event(Model):
     text: Annotated[str, Field(min_length=1, max_length=350)]
     participants: list[str]
+    source: Annotated[str, Field(min_length=3, max_length=400)] | None = None
+
+
+class SceneSegment(Model):
+    start: Annotated[str, Field(max_length=260)]
+    participants: list[str]
+    pov_access: bool
 
 
 class FamiliarityChange(Model):
@@ -161,7 +168,8 @@ class Turn(Model):
     request_id: RequestId
     expected_version: Version
     packet_id: str
-    chunk_hashes: list[Checksum]
+    chunk_hashes: list[Checksum] | None = None
+    read_token: str | None = None
     reader_text: str
     narration: Annotated[str, Field(min_length=1, max_length=120_000)]
     participants: list[str]
@@ -172,6 +180,7 @@ class Turn(Model):
     thread_updates: list[ThreadUpdate] = Field(default_factory=list)
     hook_updates: list[HookUpdate] = Field(default_factory=list)
     scene_access: list[SceneAccess] = Field(default_factory=list)
+    scene_segments: list[SceneSegment] | None = None
     new_character_evidence: dict[str, Annotated[str, Field(min_length=8, max_length=4000)]] = Field(default_factory=dict)
 
 
@@ -183,6 +192,17 @@ class AuditReport(Model):
     relationships: Annotated[str, Field(min_length=1)]
     story: dict[str, str] | None = None  # required for exact audit_story_ids from current packet
     long_term: Annotated[str, Field(min_length=1)] | None = None
+
+
+class MemoryCompaction(Model):
+    file: str
+    before_sha256: Checksum
+    old: Annotated[str, Field(min_length=1, max_length=36000)]
+    new: Annotated[str, Field(max_length=36000)]
+    reason: Annotated[str, Field(min_length=8, max_length=1000)]
+    kind: Literal["compact", "correct", "retract"]
+    source_turn: Annotated[int, Field(ge=1)]
+    evidence: Annotated[str, Field(min_length=8, max_length=400)]
 
 
 class Correction(Model):

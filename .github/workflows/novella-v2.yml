@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - main
+      - v2-file-streaming
       - 'test/novella-v2-**'
       - 'feature/v2-*'
     paths:

@@ -84,6 +84,49 @@ def knowledge_marker(fact: str, source: str) -> str:
     return "- " + fact.strip() + " [источник: " + shown + "]"
 
 
+def scene_segments(narration: str, supplied, used: list[str]) -> list[dict]:
+    """Resolve unique literal start anchors to exact contiguous scene spans."""
+    need(isinstance(supplied, list) and 1 <= len(supplied) <= 64,
+         "SCENE_SEGMENTS", "Declare each main/closed episode; first start is empty")
+    result = []
+    covered = set()
+    for i, row in enumerate(supplied):
+        need(isinstance(row, dict) and set(row) == {"start", "participants", "pov_access"},
+             "SCENE_SEGMENTS", "Episode requires start, participants, pov_access")
+        anchor, people, pov_access = row["start"], row["participants"], row["pov_access"]
+        need(isinstance(anchor, str) and type(pov_access) is bool and
+             isinstance(people, list) and all(isinstance(x, str) for x in people) and
+             len(people) == len(set(people)) and set(people) <= set(used),
+             "SCENE_SEGMENTS", "Invalid episode anchor or witnesses")
+        if i == 0:
+            need(anchor == "", "SCENE_SEGMENTS", "First episode starts at the beginning")
+            offset = 0
+        else:
+            need(1 <= len(anchor) <= 260 and narration.count(anchor) == 1,
+                 "SCENE_SEGMENTS", "Later episode start must be a unique literal excerpt")
+            offset = narration.index(anchor)
+            need(offset > result[-1]["start"], "SCENE_SEGMENTS", "Episode order must be chronological in text")
+            result[-1]["end"] = offset
+        result.append({"start": offset, "end": len(narration),
+                       "participants": people, "pov_access": pov_access})
+        covered.update(people)
+    need(covered == set(used), "SCENE_SEGMENTS", "Every actual NPC needs at least one episode")
+    return result
+
+
+def witness_source(narration: str, segments: list[dict], owner: str, source: str) -> bool:
+    if not segments:  # Pre-stream archive, only legacy evidence is available.
+        return source in narration
+    return any(source in narration[row["start"]:row["end"]] and
+               (row["pov_access"] if owner == "pov" else owner in row["participants"])
+               for row in segments)
+
+
+def archived_witness(row: dict, owner: str, source: str) -> bool:
+    return (owner == "pov" or owner in row["participants"]) and witness_source(
+        row["narration"], row.get("scene_segments", []), owner, source)
+
+
 def digest(text: str) -> str:
     return sha256(text.encode("utf-8")).hexdigest()
 
@@ -128,7 +171,7 @@ def remove_character_file(path: Path, name: str) -> None:
 
 def safe_rel(name: str) -> bool:
     return (name in {"state.md", "relationships.md", "timeline.md", "history.jsonl",
-                     "system/audit.jsonl", "novel.md", "open_threads.md", "hooks.md"}
+                     "system/audit.jsonl", "system/memory_views.json", "novel.md", "open_threads.md", "hooks.md"}
             or bool(re.fullmatch(r"(?:characters|knowledge)/[a-z][a-z0-9_]{1,49}\.md", name)))
 
 
@@ -397,7 +440,7 @@ def _speech_knowledge_flags(novel: str, scene: str, relationships: dict) -> list
 class Engine:
     def __init__(self, root: str | Path, instructions: str | Path | None = None,
                  *, scene_review_enabled: bool | None = None,
-                 scene_context_enabled: bool = False):
+                 scene_context_enabled: bool = False, file_stream_enabled: bool = False):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.instructions = Path(instructions or Path(__file__).parent)
@@ -408,6 +451,9 @@ class Engine:
             scene_review_enabled = value in {"1", "true", "on"}
         self.scene_review_enabled = scene_review_enabled
         self.scene_context_enabled = scene_context_enabled
+        self.file_stream_enabled = file_stream_enabled
+        if file_stream_enabled and (scene_context_enabled or scene_review_enabled):
+            raise ValueError('File stream is incompatible with Collector or strict Review')
 
     def _dir(self, sid: str) -> Path:
         need(bool(SESSION.fullmatch(sid)), "INVALID_SESSION", "Invalid session id")
@@ -420,16 +466,21 @@ class Engine:
         # read_text() normalizes CRLF: original author bytes must remain literal.
         return (path / name).read_bytes().decode("utf-8")
 
+    def _rules(self) -> str:
+        name = "rules_legacy.md" if not self.file_stream_enabled and (self.instructions / "rules_legacy.md").is_file() else "rules.md"
+        return self._read(self.instructions, name)
+
     def load_instructions(self, rules_only: bool = False) -> dict:
         """Full instruction texts for explicit inspection, or rules-only bootstrap.
 
         This does not persist ChatGPT's chat memory. The client retains the
         returned text in its current conversation context.
         """
-        rules = self._read(self.instructions, "rules.md")
+        rules = self._rules()
         if rules_only:
             return {"rules": {"content": rules, "sha256": digest(rules), "chars": len(rules)},
-                    "refresh_policy": CONTEXT_MODE if self.scene_context_enabled else LEGACY_MODE,
+                    "refresh_policy": "file_stream" if self.file_stream_enabled else CONTEXT_MODE if self.scene_context_enabled else LEGACY_MODE,
+                    **({"file_stream_enabled": True} if self.file_stream_enabled else {}),
                     "scene_context_enabled": self.scene_context_enabled,
                     "scene_review_enabled": self.scene_review_enabled}
         skin = self._read(self.instructions, "skin_builder.md")
@@ -439,7 +490,8 @@ class Engine:
                       "chars": len(rules)},
             "skin_builder": {"content": skin, "sha256": digest(skin),
                              "chars": len(skin), "empty": not bool(skin.strip())},
-            "refresh_policy": CONTEXT_MODE if self.scene_context_enabled else LEGACY_MODE,
+            "refresh_policy": "file_stream" if self.file_stream_enabled else CONTEXT_MODE if self.scene_context_enabled else LEGACY_MODE,
+                    **({"file_stream_enabled": True} if self.file_stream_enabled else {}),
             "scene_context_enabled": self.scene_context_enabled,
             **({"scene_builder": {"content": builder, "sha256": digest(builder), "chars": len(builder)}}
                if self.scene_context_enabled else {}),
@@ -453,6 +505,7 @@ class Engine:
             "rules_sha256": data["rules"]["sha256"],
             "skin_builder_sha256": data["skin_builder"]["sha256"],
             "skin_builder_empty": data["skin_builder"]["empty"],
+            **({"file_stream_enabled": True} if self.file_stream_enabled else {}),
             "scene_context_enabled": self.scene_context_enabled,
             **({"scene_builder_sha256": data["scene_builder"]["sha256"]}
                if self.scene_context_enabled else {}),
@@ -747,19 +800,22 @@ class Engine:
     @staticmethod
     def _active(path: Path) -> list[dict]:
         active: list[dict] = []
-        for line in (path / "history.jsonl").read_text(encoding="utf-8").splitlines():
-            row = json.loads(line)
-            if row["kind"] == "turn":
-                active.append(row)
-            elif row["kind"] == "rollback":
-                need(bool(active) and active[-1]["request_id"] == row["reverts"],
-                     "HISTORY_INTEGRITY", "Invalid rollback marker")
-                active.pop()
+        with (path / "history.jsonl").open(encoding="utf-8") as handle:
+            for line in handle:
+                row = json.loads(line)
+                if row["kind"] == "turn":
+                    active.append(row)
+                elif row["kind"] == "rollback":
+                    need(bool(active) and active[-1]["request_id"] == row["reverts"],
+                         "HISTORY_INTEGRITY", "Invalid rollback marker")
+                    active.pop()
         return active
 
     @staticmethod
     def _source_signature(path: Path, relevant: set[str], kind: str) -> list[list]:
         names = ["novel.md", "state.md", "relationships.md", "timeline.md"]
+        if (path / "system/memory_views.json").exists():
+            names.append("system/memory_views.json")
         if (path / "open_threads.md").exists():
             names.append("open_threads.md")
         if (path / "hooks.md").exists():
@@ -774,6 +830,17 @@ class Engine:
         # Instruction snapshots have separate version hashes in the packet.
         sources = [path / name for name in names]
         return [[str(p), sha256(p.read_bytes()).hexdigest()] for p in sources]
+
+    def _packet_available(self, path: Path, packet: dict) -> bool:
+        if packet.get("file_stream"):
+            from .file_stream import verify_snapshot
+            try:
+                verify_snapshot(path, packet)
+                return True
+            except (EngineError, OSError, UnicodeError):
+                return False
+        return ((path / "system/packet.json").is_file() and
+                packet.get("packet_stamp") == self._packet_stamp(path))
 
     @staticmethod
     def _packet_stamp(path: Path) -> str:
@@ -1009,6 +1076,8 @@ class Engine:
         need(isinstance(reader_text, str), "INPUT_TEXT", "Reader input must be text")
         need(request_id is None or (isinstance(request_id, str) and
              1 <= len(request_id) <= 100), "REQUEST_ID", "Invalid request id")
+        need(not (kind == "turn" and self.file_stream_enabled), "FILE_STREAM_REQUIRED",
+             "Use start_v2_file_turn for ordinary scenes")
         collect = kind == "turn" and self.scene_context_enabled
         mode = CONTEXT_MODE if collect else LEGACY_MODE
         need(not collect or request_id is not None, "REQUEST_ID", "Collector requires a stable request id")
@@ -1067,7 +1136,7 @@ class Engine:
             elif kind == "audit":
                 for row in _recent_turns(path, 15):
                     relevant.update(row.get("participants", []))
-                if meta["audit_due"] == 60:
+                if meta["audit_due"] in (15, 60):
                     relevant = cast
             need(relevant <= cast | set(proposals), "UNKNOWN_CHARACTER", "Character not registered in novel or prepared as a proposal")
             need(set(proposals) <= relevant, "CHARACTER_PROPOSALS", "New NPC proposals must be prepared participants")
@@ -1077,7 +1146,7 @@ class Engine:
             builder = self._read(self.instructions, "scene_builder.md") if collect else None
             builder_sha = digest(builder) if builder is not None else None
             need(not collect or bool(builder.strip()), "SCENE_BUILDER_EMPTY", "Collector instruction must not be empty")
-            rules = self._read(self.instructions, "rules.md")
+            rules = self._rules()
             skin = self._read(self.instructions, "skin_builder.md") if kind == "turn" else None
             rules_sha = digest(rules)
             skin_sha = digest(skin) if skin is not None else None
@@ -1113,11 +1182,13 @@ class Engine:
                  pending.get("skin_sha256") == skin_sha and
                  pending.get("author_reminder_sha256") == reminder_sha and
                  pending.get("scene_review_enabled") == self.scene_review_enabled and
-                (path / "system/packet.json").is_file() and
-                pending.get("packet_stamp") == self._packet_stamp(path) and
+                self._packet_available(path, pending) and
                 (pending.get("phase") != "director" or
                  ((path / "system/scene_context.md").is_file() and
                   digest(self._read(path, "system/scene_context.md")) == pending.get("scene_context_sha256")))):
+                if pending.get("file_stream"):
+                    from .file_stream import _manifest
+                    return _manifest(self, pending, meta, True)
                 return self._manifest(pending, meta["audit_due"], reused=True)
             if kind == "canon":
                 files = {"original.txt": self._read(path, "original.txt"),
@@ -1232,6 +1303,9 @@ class Engine:
             if reminder is not None and not collect:
                 # A literary reminder, not a review gate; Skin Builder remains last.
                 context["author_reminder"] = reminder
+            if kind == "audit" and self.file_stream_enabled:
+                from .file_stream import audit_packet
+                return audit_packet(self, path, meta, context, signature, request_id, rules_sha, audit_ids)
             payload = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
             skin_chunk_start = None
             if skin is not None and not collect:
@@ -1286,6 +1360,8 @@ class Engine:
             need(packet is not None and packet["id"] == packet_id and
                  packet["version"] == meta["version"], "PACKET_EXPIRED",
                  "Prepare fresh context only if this packet actually expired")
+            need(not self.file_stream_enabled or packet["kind"] != "turn" or packet.get("file_stream"),
+                 "FILE_STREAM_REQUIRED", "Old gameplay packet disabled")
             need(type(index) is int and 0 <= index < len(packet["offsets"]),
                  "CHUNK_INDEX", "Invalid chunk index")
             need(packet.get("instructions_mode") in (LEGACY_MODE, CONTEXT_MODE) and
@@ -1299,9 +1375,15 @@ class Engine:
                 need(digest(self._read(self.instructions, "skin_builder.md")) == packet["skin_sha256"],
                      "SKIN_VERSION_CHANGED", "Skin Builder changed; prepare fresh context")
             offset, length = packet["offsets"][index]
-            with (path / "system/packet.json").open("rb") as handle:
-                handle.seek(offset)
-                fragment_bytes = handle.read(length)
+            if packet.get("file_stream"):
+                from .file_stream import chunk_path
+                target = chunk_path(path, packet, index)
+                need(target.is_file(), "PACKET_EXPIRED", "File snapshot missing; restart with same request")
+                fragment_bytes = target.read_bytes()
+            else:
+                with (path / "system/packet.json").open("rb") as handle:
+                    handle.seek(offset)
+                    fragment_bytes = handle.read(length)
             need(len(fragment_bytes) == length and
                  sha256(fragment_bytes).hexdigest() == packet["hashes"][index],
                  "CHUNK_HASH", "Stored context packet has changed")
@@ -1311,25 +1393,38 @@ class Engine:
                 atomic(path / "system/meta.json", dump(meta))
             unread = [i for i in range(len(packet["hashes"]))
                       if i not in packet["received"]]
+            ready = bool(packet.get("file_stream") and packet.get("phase") in ("stream_skin", "stream_audit") and not unread)
             return {"index": index, "content": fragment,
+                     **({"read_token": packet["read_token"]} if ready else {}),
+                     "ready_to_audit": bool(ready and packet["kind"] == "audit"),
+                     **(packet["documents"][index] if packet.get("file_stream") else {}),
+                     "ready_to_write": bool(packet.get("file_stream") and
+                         packet.get("phase") == "stream_skin" and not unread),
                      "phase": ("skin_builder" if packet.get("skin_chunk_start") is not None
                                and index >= packet["skin_chunk_start"] else packet.get("phase", "context")),
-                    "sha256": packet["hashes"][index],
+                    **({} if packet.get("file_stream") else {"sha256": packet["hashes"][index]}),
                     "chunk_count": len(packet["hashes"]), "packet_id": packet_id,
                     "next_chunk_index": unread[0] if unread else None,
                     "unread_chunk_indices": unread,
                     "all_chunks_read": not unread}
 
     @staticmethod
-    def _receipt(meta: dict, packet_id: str, hashes: list[str], kind: str) -> dict:
+    def _receipt(meta: dict, packet_id: str, hashes: list[str] | None, kind: str,
+                 read_token: str | None = None) -> dict:
         p = meta.get("packet")
         need(p is not None and p["id"] == packet_id and
              p["version"] == meta["version"] and p["kind"] == kind,
              "PACKET_EXPIRED", "Use the current prepared context")
         need(p.get("instructions_mode") in (LEGACY_MODE, CONTEXT_MODE),
              "PACKET_EXPIRED", "Prepare fresh context in the new reading order")
-        need(hashes == p["hashes"] and
-             set(p["received"]) == set(range(len(p["hashes"]))),
+        need(not p.get("file_stream") or p.get("phase") == ("stream_audit" if kind == "audit" else "stream_skin"),
+             "STREAM_PHASE", "Read final Skin Builder before saving")
+        if p.get("file_stream"):
+            need(read_token == p.get("read_token") and bool(read_token),
+                 "STREAM_RECEIPT", "Use current read_token from the final full-text chunk")
+        else:
+            need(hashes == p["hashes"], "PACKET_INCOMPLETE", "Read and verify all legacy chunk hashes")
+        need(set(p["received"]) == set(range(len(p["hashes"]))),
              "PACKET_INCOMPLETE", "Read and verify all 36000-character chunks")
         return p
 
@@ -1395,7 +1490,7 @@ class Engine:
         need(packet.get("source_signature") ==
              self._source_signature(path, self._cast(path), "turn"),
              "SOURCE_CHANGED", "A source changed; prepare a fresh collector packet")
-        need(digest(self._read(self.instructions, "rules.md")) == packet.get("rules_sha256"),
+        need(digest(self._rules()) == packet.get("rules_sha256"),
              "RULES_VERSION_CHANGED", "Rules changed; prepare fresh context")
         need(digest(self._read(self.instructions, "scene_builder.md")) == packet.get("scene_builder_sha256"),
              "SCENE_BUILDER_VERSION_CHANGED", "Scene Builder changed; prepare fresh context")
@@ -1586,7 +1681,7 @@ class Engine:
             actual_sha = digest(skin)
             need(skin_sha256 == actual_sha == packet.get("skin_sha256"), "SKIN_VERSION_CHANGED",
                  "Refresh the active Skin Builder: prepare and read the fresh packet")
-            need(digest(self._read(self.instructions, "rules.md")) == packet.get("rules_sha256"),
+            need(digest(self._rules()) == packet.get("rules_sha256"),
                  "RULES_VERSION_CHANGED", "Rules changed; prepare and read the fresh packet")
             sections = scene_preflight.review_sections(skin)
             problems = (scene_preflight.layout_errors(skin, narration, meta["turn"] + 1)
@@ -1607,11 +1702,11 @@ class Engine:
                     "skin_sha256": actual_sha, "narration_sha256": digest(narration)}
 
     def commit(self, sid: str, data: dict) -> dict:
-        required = {"request_id", "expected_version", "packet_id", "chunk_hashes",
+        required = {"request_id", "expected_version", "packet_id",
                     "reader_text", "narration", "participants", "state",
                     "knowledge", "events", "relations"}
         need(isinstance(data, dict) and required <= set(data) and
-             set(data) <= required | {"thread_updates", "hook_updates", "scene_access",
+             set(data) <= required | {"chunk_hashes", "read_token", "scene_segments", "thread_updates", "hook_updates", "scene_access",
                                        "new_character_evidence"},
              "TURN_FIELDS", "Turn payload has fixed storage fields")
         req = data["request_id"]
@@ -1639,12 +1734,18 @@ class Engine:
             self._version(meta, data["expected_version"])
             need(meta["approved"] and not meta["audit_due"], "AUDIT_GATE",
                  "Approval or audit required")
-            packet = self._receipt(meta, data["packet_id"], data["chunk_hashes"], "turn")
+            packet = self._receipt(meta, data["packet_id"], data.get("chunk_hashes"), "turn", data.get("read_token"))
+            need(not self.file_stream_enabled or packet.get("file_stream"), "FILE_STREAM_REQUIRED",
+                 "Legacy prepared turns are disabled in file-stream mode")
             self._director_gate(path, packet)
             need(packet.get("director_version") == meta["version"], "DIRECTOR_REQUIRED",
                  "Prepare a new director-bound packet before saving")
-            need(packet.get("packet_stamp") == self._packet_stamp(path),
-                 "PACKET_CHANGED", "Prepared context bytes changed before commit")
+            if packet.get("file_stream"):
+                from .file_stream import verify_snapshot
+                verify_snapshot(path, packet)
+            else:
+                need(packet.get("packet_stamp") == self._packet_stamp(path),
+                     "PACKET_CHANGED", "Prepared context bytes changed before commit")
             need(packet.get("request_id") is None or
                  packet["request_id"] == req, "REQUEST_ID_MISMATCH",
                  "Prepared request ID and committed request ID differ")
@@ -1660,10 +1761,13 @@ class Engine:
             skin = self._read(self.instructions, "skin_builder.md")
             need(digest(skin) == packet.get("skin_sha256"), "SKIN_VERSION_CHANGED",
                  "Refresh the active Skin Builder: prepare and read the fresh packet")
-            need(digest(self._read(self.instructions, "rules.md")) == packet.get("rules_sha256"),
+            need(digest(self._rules()) == packet.get("rules_sha256"),
                  "RULES_VERSION_CHANGED", "Rules changed; prepare and read the fresh packet")
             need(packet.get("scene_review_enabled") == self.scene_review_enabled,
                  "REVIEW_MODE_CHANGED", "Prepare fresh context for the current review mode")
+            if packet.get("file_stream"):
+                from .file_stream import check_reminder
+                check_reminder(self, meta, packet)
             if self.scene_review_enabled and (scene_preflight.is_formatted_builder(skin)
                                                or packet.get("new_characters")):
                 receipt = meta.get("scene_review") or {}
@@ -1685,6 +1789,8 @@ class Engine:
                  "Load any entering character before writing")
             need(isinstance(data["narration"], str) and bool(data["narration"].strip())
                  and len(data["narration"]) <= 120_000, "SCENE_TEXT", "Invalid full scene")
+            segments = (scene_segments(data["narration"], data.get("scene_segments"), used)
+                        if packet.get("file_stream") or "scene_segments" in data else [])
             # Persist only proposals actually used in the final saved scene.
             new_npcs = {name: dict(row) for name, row in proposals.items() if name in used}
             final_evidence = data.get("new_character_evidence", {})
@@ -1694,7 +1800,8 @@ class Engine:
                  "CHARACTER_SOURCE", "Final NPC evidence belongs only to used temporary NPCs")
             for name, quote in final_evidence.items():
                 new_npcs[name]["established_text"] = quote
-            need(all(row["established_text"] in data["narration"] for row in new_npcs.values()),
+            need(all(witness_source(data["narration"], segments, name, row["established_text"])
+                     for name, row in new_npcs.items()),
                  "CHARACTER_SOURCE", "New NPC card requires an exact excerpt from the final approved scene")
             cast = registered_cast | set(new_npcs)
             state = validate_state(data["state"], cast, meta["turn"] + 1)
@@ -1721,7 +1828,7 @@ class Engine:
                      isinstance(item["source"], str) and
                      8 <= len(item["source"]) <= 260 and
                      "\n" not in item["source"] and
-                     item["source"] in data["narration"],
+                     witness_source(data["narration"], segments, witness, item["source"]),
                      "SCENE_ACCESS", "Access must be supported by a direct scene excerpt")
                 access_ids.add(witness)
             need(set(used) <= present_during_turn | access_ids,
@@ -1815,8 +1922,8 @@ class Engine:
                      f"Knowledge fact for {owner} must be single-line (1–350 characters)")
                 need(isinstance(source, str) and 3 <= len(source) <= 400,
                      "KNOWLEDGE_SOURCE", f"Knowledge source for {owner} must be 3–400 characters")
-                need(source in data["narration"], "KNOWLEDGE_SOURCE",
-                     f"Knowledge source for {owner} must be an exact excerpt from the saved scene")
+                need(witness_source(data["narration"], segments, owner, source), "KNOWLEDGE_SOURCE",
+                     f"Knowledge source for {owner} must be an exact excerpt in an episode accessible to that character")
                 filename = "knowledge/" + owner + ".md"
                 current = files.get(filename)
                 if current is None:
@@ -1833,8 +1940,9 @@ class Engine:
             need(isinstance(data["events"], list), "EVENTS_TYPE", "Events must be a list")
             timeline = before_timeline
             for event in data["events"]:
-                need(isinstance(event, dict) and set(event) == {"text", "participants"},
-                     "EVENT_FIELDS", "Timeline only needs text and participants")
+                fields = {"text", "participants", "source"} if segments else {"text", "participants"}
+                need(isinstance(event, dict) and set(event) == fields,
+                     "EVENT_FIELDS", "Timeline requires milestone, participants and literal source in file-stream mode")
                 text = event["text"]
                 names = event["participants"]
                 need(isinstance(text, str) and 0 < len(text.strip()) <= 350 and
@@ -1842,6 +1950,12 @@ class Engine:
                      isinstance(names, list) and all(isinstance(n, str) for n in names)
                      and len(names) == len(set(names)) and set(names) <= set(used) | {"pov"},
                      "EVENT_DATA", "Event must be a single-line milestone with known participants")
+                if segments:
+                    source = event["source"]
+                    need(isinstance(source, str) and 3 <= len(source) <= 400 and
+                         any(source in data["narration"][row["start"]:row["end"]] and
+                             set(names) <= (set(row["participants"]) | ({"pov"} if row["pov_access"] else set()))
+                             for row in segments), "EVENT_SOURCE", "Timeline event must have a matching episode")
                 need("\n" + text.strip() + "\n" not in timeline,
                      "EVENT_DUPLICATE", "Identical world milestone already recorded")
                 timeline += ("\nХод " + str(meta["turn"] + 1) +
@@ -1859,6 +1973,7 @@ class Engine:
             record = {"kind": "turn", "turn": meta["turn"] + 1, "request_id": req,
                       "reader_text": data["reader_text"], "narration": data["narration"],
                       "participants": list(used), "scene_access": access,
+                      **({"scene_segments": segments} if segments else {}),
                       "knowledge": knowledge_rows,
                       "events": data["events"], "relations": data["relations"],
                       "thread_updates": thread_changes,
@@ -1944,14 +2059,19 @@ class Engine:
 
     def audit(self, sid: str, expected_version: int, packet_id: str,
               chunk_hashes: list[str], report: dict[str, str],
-              corrections: dict[str, dict] | None = None) -> dict:
+              corrections: dict[str, dict] | None = None, read_token: str | None = None,
+              memory_compactions: list[dict] | None = None) -> dict:
         with self._locked(sid) as (path, meta):
             self._version(meta, expected_version)
-            packet = self._receipt(meta, packet_id, chunk_hashes, "audit")
-            need(packet.get("packet_stamp") == self._packet_stamp(path),
-                 "PACKET_CHANGED", "Prepared audit context bytes changed")
+            packet = self._receipt(meta, packet_id, chunk_hashes, "audit", read_token)
+            if packet.get("file_stream"):
+                from .file_stream import verify_snapshot
+                verify_snapshot(path, packet)
+            else:
+                need(packet.get("packet_stamp") == self._packet_stamp(path),
+                     "PACKET_CHANGED", "Prepared audit context bytes changed")
             need(meta["audit_due"] in (15, 60), "AUDIT_NOT_DUE", "No audit due")
-            need(digest(self._read(self.instructions, "rules.md")) == packet.get("rules_sha256"),
+            need(digest(self._rules()) == packet.get("rules_sha256"),
                  "RULES_VERSION_CHANGED", "Rules changed; prepare and read the fresh audit packet")
             required = {"continuity", "state", "knowledge", "timeline", "relationships"}
             if meta["audit_due"] == 60:
@@ -1995,6 +2115,17 @@ class Engine:
             trail: list[dict] = []
             cast = self._cast(path)
             archived = self._active(path)
+            memory_trail = []
+            if memory_compactions:
+                from . import memory_views
+                need(packet.get("file_stream") and isinstance(memory_compactions, list),
+                     "MEMORY_PATCH", "Use file-stream audit for memory compaction")
+                need(not any(isinstance(row, dict) and row.get("file") in corrections
+                             for row in memory_compactions), "MEMORY_PATCH",
+                     "Do not combine raw correction and working-memory edit on the same file")
+                views, memory_trail = memory_views.revise(
+                    self, path, memory_views.load(self, path), memory_compactions, archived, cast)
+                changes[memory_views.NAME] = dump(views)
             if meta.get("relationship_file_hash"):
                 need(digest(self._read(path, "relationships.md")) ==
                      meta["relationship_file_hash"],
@@ -2047,9 +2178,7 @@ class Engine:
                     need(isinstance(quote, str) and
                          8 <= len(quote) <= 260 and
                          quote in after[len(current):] and
-                         any(quote in scene["narration"] and
-                             (owner == "pov" or owner in scene["participants"])
-                             for scene in archived),
+                         any(archived_witness(scene, owner, quote) for scene in archived),
                          "AUDIT_KNOWLEDGE_EVIDENCE",
                          "Appended personal knowledge needs an exact witnessed scene quote")
                 elif name == "timeline.md":
@@ -2088,8 +2217,7 @@ class Engine:
             for old_turn in archived:
                 for fact in old_turn.get("knowledge", []):
                     owner = fact["owner"]
-                    need(fact["source"] in old_turn["narration"] and
-                         (owner == "pov" or owner in old_turn["participants"]),
+                    need(archived_witness(old_turn, owner, fact["source"]),
                          "AUDIT_KNOWLEDGE_PROVENANCE",
                          "Archived personal fact has no witnessed source in its own scene")
                     filename = "knowledge/" + owner + ".md"
@@ -2142,7 +2270,7 @@ class Engine:
                          "AUDIT_MISSING_HOOK", "A backfilled story hook disappeared")
             changes["system/audit.jsonl"] = audit_log + dump(
                 {"turn": meta["turn"], "level": meta["audit_due"],
-                 "report": report, "corrections": trail}) + "\n"
+                 "report": report, "corrections": trail, "memory_compactions": memory_trail}) + "\n"
             new = {**meta, "version": meta["version"] + 1, "audit_due": 0,
                    "hook_file_hash": digest(hook_ledger),
                    "first_seen": self._first_seen_from_archive(archived),
@@ -2156,6 +2284,7 @@ class Engine:
                 new["first_seen"], audited_state["datetime"])
             return {"audited": True, "turn": meta["turn"],
                     "version": new["version"], "corrections": len(trail),
+                    "memory_compactions": len(memory_trail),
                     "plot_findings": {
                         "overdue": findings["author_deadlines_overdue"],
                         "stale": findings["stale_hooks"],
@@ -2174,3 +2303,40 @@ class Engine:
                     if row["turn"] >= start and (end is None or row["turn"] <= end)
                     and (not query or query.casefold() in
                          (row["narration"] + "\n" + row["reader_text"]).casefold())]
+
+    def history_page(self, sid: str, start: int = 1, end: int | None = None,
+                     query: str = "", limit: int = 30, mode: str = "index", offset: int = 0) -> dict:
+        """Bounded history transport: index newest first; exact one-turn archive fragments."""
+        need(type(start) is int and start >= 1 and (end is None or type(end) is int and end >= start)
+             and type(limit) is int and 1 <= limit <= 100 and type(offset) is int and offset >= 0
+             and mode in ("index", "full") and isinstance(query, str),
+             "HISTORY_RANGE", "Invalid bounded history request")
+        need(mode != "full" or start == end, "HISTORY_RANGE", "Full history requires one exact turn")
+        with self._locked(sid) as (path, meta):
+            reverted = set()
+            result = []
+            for row in _backward_history(path / "history.jsonl"):
+                if row["kind"] == "rollback":
+                    reverted.add(row["reverts"])
+                    continue
+                if row["kind"] != "turn" or row["request_id"] in reverted:
+                    continue
+                if row["turn"] < start:
+                    break
+                if end is not None and row["turn"] > end:
+                    continue
+                if query and query.casefold() not in (row["narration"] + "\n" + row["reader_text"]).casefold():
+                    continue
+                if mode == "full":
+                    text = dump(row)
+                    need(offset <= len(text), "HISTORY_RANGE", "History offset outside turn")
+                    part = text[offset:offset + CHUNK_SIZE]
+                    nxt = offset + len(part)
+                    return {"turn": start, "version": meta["version"], "content": part,
+                            "offset": offset, "next_offset": nxt if nxt < len(text) else None,
+                            "total_chars": len(text)}
+                result.append({"turn": row["turn"], "participants": row["participants"]})
+                if len(result) > limit:
+                    return {"matches": result[:limit], "next_end": result[limit-1]["turn"] - 1,
+                            "version": meta["version"]}
+            return {"matches": result, "next_end": None, "version": meta["version"]}
