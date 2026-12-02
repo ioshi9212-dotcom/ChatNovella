@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import secrets
 
-from .engine import (CHUNK_SIZE, LEGACY_MODE, atomic, chunks, digest, dump,
+from .engine import (CHUNK_SIZE, LEGACY_MODE, EngineError, atomic, chunks, digest, dump,
                      need, validate_state, validate_relations, _recent_turns,
                      _seen_request, _archived_request, CHARACTER_RULE)
 from . import hooks as story_hooks, threads as open_threads
@@ -45,7 +45,8 @@ def _check(engine, path, meta, packet_id, request_id):
     need(packet["request_id"] == request_id, "REQUEST_ID_MISMATCH", "Use original request")
     need(not engine.scene_context_enabled and not engine.scene_review_enabled,
          "STREAM_MODE", "File stream requires collector and strict review disabled")
-    need(packet["packet_stamp"] == engine._packet_stamp(path),
+    need((path / "system/packet.json").is_file() and
+         packet["packet_stamp"] == engine._packet_stamp(path),
          "PACKET_CHANGED", "Stored file stream changed")
     need(packet["source_signature"] == engine._source_signature(
          path, set(packet["participants"]) - set(packet["new_characters"]), "turn"),
@@ -75,8 +76,14 @@ def start(engine, sid, reader_text, request_id):
         old = meta.get("packet")
         if old and old.get("file_stream") and old["request_id"] == request_id:
             need(old["reader_text"] == reader_text, "REQUEST_REUSED", "Reader input changed")
-            # Explicit restart is only needed on changed sources or instructions.
-            return _manifest(engine, _check(engine, path, meta, old["id"], request_id), meta, True)
+            try:
+                return _manifest(engine, _check(engine, path, meta, old["id"], request_id), meta, True)
+            except EngineError as exc:
+                if exc.code not in {"PACKET_EXPIRED", "PACKET_CHANGED", "SOURCE_CHANGED",
+                                    "RULES_VERSION_CHANGED", "SKIN_VERSION_CHANGED"}:
+                    raise
+                # Rebuild only when the original snapshot truly expired.
+                # Keep the same logical request ID and reader input.
     brief = engine.director_brief(sid)
     with engine._locked(sid) as (path, meta):
         need(brief["version"] == meta["version"] and meta["approved"] and not meta["audit_due"],
