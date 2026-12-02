@@ -113,6 +113,13 @@ class Knowledge(Model):
 class Event(Model):
     text: Annotated[str, Field(min_length=1, max_length=350)]
     participants: list[str]
+    source: Annotated[str, Field(min_length=3, max_length=400)] | None = None
+
+
+class SceneSegment(Model):
+    start: Annotated[str, Field(max_length=260)]
+    participants: list[str]
+    pov_access: bool
 
 
 class FamiliarityChange(Model):
@@ -173,6 +180,7 @@ class Turn(Model):
     thread_updates: list[ThreadUpdate] = Field(default_factory=list)
     hook_updates: list[HookUpdate] = Field(default_factory=list)
     scene_access: list[SceneAccess] = Field(default_factory=list)
+    scene_segments: list[SceneSegment] | None = None
     new_character_evidence: dict[str, Annotated[str, Field(min_length=8, max_length=4000)]] = Field(default_factory=dict)
 
 

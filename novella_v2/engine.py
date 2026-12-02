@@ -84,6 +84,49 @@ def knowledge_marker(fact: str, source: str) -> str:
     return "- " + fact.strip() + " [источник: " + shown + "]"
 
 
+def scene_segments(narration: str, supplied, used: list[str]) -> list[dict]:
+    """Resolve unique literal start anchors to exact contiguous scene spans."""
+    need(isinstance(supplied, list) and 1 <= len(supplied) <= 64,
+         "SCENE_SEGMENTS", "Declare each main/closed episode; first start is empty")
+    result = []
+    covered = set()
+    for i, row in enumerate(supplied):
+        need(isinstance(row, dict) and set(row) == {"start", "participants", "pov_access"},
+             "SCENE_SEGMENTS", "Episode requires start, participants, pov_access")
+        anchor, people, pov_access = row["start"], row["participants"], row["pov_access"]
+        need(isinstance(anchor, str) and type(pov_access) is bool and
+             isinstance(people, list) and all(isinstance(x, str) for x in people) and
+             len(people) == len(set(people)) and set(people) <= set(used),
+             "SCENE_SEGMENTS", "Invalid episode anchor or witnesses")
+        if i == 0:
+            need(anchor == "", "SCENE_SEGMENTS", "First episode starts at the beginning")
+            offset = 0
+        else:
+            need(1 <= len(anchor) <= 260 and narration.count(anchor) == 1,
+                 "SCENE_SEGMENTS", "Later episode start must be a unique literal excerpt")
+            offset = narration.index(anchor)
+            need(offset > result[-1]["start"], "SCENE_SEGMENTS", "Episode order must be chronological in text")
+            result[-1]["end"] = offset
+        result.append({"start": offset, "end": len(narration),
+                       "participants": people, "pov_access": pov_access})
+        covered.update(people)
+    need(covered == set(used), "SCENE_SEGMENTS", "Every actual NPC needs at least one episode")
+    return result
+
+
+def witness_source(narration: str, segments: list[dict], owner: str, source: str) -> bool:
+    if not segments:  # Pre-stream archive, only legacy evidence is available.
+        return source in narration
+    return any(source in narration[row["start"]:row["end"]] and
+               (row["pov_access"] if owner == "pov" else owner in row["participants"])
+               for row in segments)
+
+
+def archived_witness(row: dict, owner: str, source: str) -> bool:
+    return (owner == "pov" or owner in row["participants"]) and witness_source(
+        row["narration"], row.get("scene_segments", []), owner, source)
+
+
 def digest(text: str) -> str:
     return sha256(text.encode("utf-8")).hexdigest()
 
@@ -750,14 +793,15 @@ class Engine:
     @staticmethod
     def _active(path: Path) -> list[dict]:
         active: list[dict] = []
-        for line in (path / "history.jsonl").read_text(encoding="utf-8").splitlines():
-            row = json.loads(line)
-            if row["kind"] == "turn":
-                active.append(row)
-            elif row["kind"] == "rollback":
-                need(bool(active) and active[-1]["request_id"] == row["reverts"],
-                     "HISTORY_INTEGRITY", "Invalid rollback marker")
-                active.pop()
+        with (path / "history.jsonl").open(encoding="utf-8") as handle:
+            for line in handle:
+                row = json.loads(line)
+                if row["kind"] == "turn":
+                    active.append(row)
+                elif row["kind"] == "rollback":
+                    need(bool(active) and active[-1]["request_id"] == row["reverts"],
+                         "HISTORY_INTEGRITY", "Invalid rollback marker")
+                    active.pop()
         return active
 
     @staticmethod
@@ -1719,6 +1763,8 @@ class Engine:
                  "Load any entering character before writing")
             need(isinstance(data["narration"], str) and bool(data["narration"].strip())
                  and len(data["narration"]) <= 120_000, "SCENE_TEXT", "Invalid full scene")
+            segments = (scene_segments(data["narration"], data.get("scene_segments"), used)
+                        if packet.get("file_stream") or "scene_segments" in data else [])
             # Persist only proposals actually used in the final saved scene.
             new_npcs = {name: dict(row) for name, row in proposals.items() if name in used}
             final_evidence = data.get("new_character_evidence", {})
@@ -1728,7 +1774,8 @@ class Engine:
                  "CHARACTER_SOURCE", "Final NPC evidence belongs only to used temporary NPCs")
             for name, quote in final_evidence.items():
                 new_npcs[name]["established_text"] = quote
-            need(all(row["established_text"] in data["narration"] for row in new_npcs.values()),
+            need(all(witness_source(data["narration"], segments, name, row["established_text"])
+                     for name, row in new_npcs.items()),
                  "CHARACTER_SOURCE", "New NPC card requires an exact excerpt from the final approved scene")
             cast = registered_cast | set(new_npcs)
             state = validate_state(data["state"], cast, meta["turn"] + 1)
@@ -1755,7 +1802,7 @@ class Engine:
                      isinstance(item["source"], str) and
                      8 <= len(item["source"]) <= 260 and
                      "\n" not in item["source"] and
-                     item["source"] in data["narration"],
+                     witness_source(data["narration"], segments, witness, item["source"]),
                      "SCENE_ACCESS", "Access must be supported by a direct scene excerpt")
                 access_ids.add(witness)
             need(set(used) <= present_during_turn | access_ids,
@@ -1849,8 +1896,8 @@ class Engine:
                      f"Knowledge fact for {owner} must be single-line (1–350 characters)")
                 need(isinstance(source, str) and 3 <= len(source) <= 400,
                      "KNOWLEDGE_SOURCE", f"Knowledge source for {owner} must be 3–400 characters")
-                need(source in data["narration"], "KNOWLEDGE_SOURCE",
-                     f"Knowledge source for {owner} must be an exact excerpt from the saved scene")
+                need(witness_source(data["narration"], segments, owner, source), "KNOWLEDGE_SOURCE",
+                     f"Knowledge source for {owner} must be in an episode accessible to that character")
                 filename = "knowledge/" + owner + ".md"
                 current = files.get(filename)
                 if current is None:
@@ -1867,8 +1914,9 @@ class Engine:
             need(isinstance(data["events"], list), "EVENTS_TYPE", "Events must be a list")
             timeline = before_timeline
             for event in data["events"]:
-                need(isinstance(event, dict) and set(event) == {"text", "participants"},
-                     "EVENT_FIELDS", "Timeline only needs text and participants")
+                fields = {"text", "participants", "source"} if segments else {"text", "participants"}
+                need(isinstance(event, dict) and set(event) == fields,
+                     "EVENT_FIELDS", "Timeline requires milestone, participants and literal source in file-stream mode")
                 text = event["text"]
                 names = event["participants"]
                 need(isinstance(text, str) and 0 < len(text.strip()) <= 350 and
@@ -1876,6 +1924,12 @@ class Engine:
                      isinstance(names, list) and all(isinstance(n, str) for n in names)
                      and len(names) == len(set(names)) and set(names) <= set(used) | {"pov"},
                      "EVENT_DATA", "Event must be a single-line milestone with known participants")
+                if segments:
+                    source = event["source"]
+                    need(isinstance(source, str) and 3 <= len(source) <= 400 and
+                         any(source in data["narration"][row["start"]:row["end"]] and
+                             set(names) <= (set(row["participants"]) | ({"pov"} if row["pov_access"] else set()))
+                             for row in segments), "EVENT_SOURCE", "Timeline event must have a matching episode")
                 need("\n" + text.strip() + "\n" not in timeline,
                      "EVENT_DUPLICATE", "Identical world milestone already recorded")
                 timeline += ("\nХод " + str(meta["turn"] + 1) +
@@ -1893,6 +1947,7 @@ class Engine:
             record = {"kind": "turn", "turn": meta["turn"] + 1, "request_id": req,
                       "reader_text": data["reader_text"], "narration": data["narration"],
                       "participants": list(used), "scene_access": access,
+                      **({"scene_segments": segments} if segments else {}),
                       "knowledge": knowledge_rows,
                       "events": data["events"], "relations": data["relations"],
                       "thread_updates": thread_changes,
@@ -2081,9 +2136,7 @@ class Engine:
                     need(isinstance(quote, str) and
                          8 <= len(quote) <= 260 and
                          quote in after[len(current):] and
-                         any(quote in scene["narration"] and
-                             (owner == "pov" or owner in scene["participants"])
-                             for scene in archived),
+                         any(archived_witness(scene, owner, quote) for scene in archived),
                          "AUDIT_KNOWLEDGE_EVIDENCE",
                          "Appended personal knowledge needs an exact witnessed scene quote")
                 elif name == "timeline.md":
@@ -2122,8 +2175,7 @@ class Engine:
             for old_turn in archived:
                 for fact in old_turn.get("knowledge", []):
                     owner = fact["owner"]
-                    need(fact["source"] in old_turn["narration"] and
-                         (owner == "pov" or owner in old_turn["participants"]),
+                    need(archived_witness(old_turn, owner, fact["source"]),
                          "AUDIT_KNOWLEDGE_PROVENANCE",
                          "Archived personal fact has no witnessed source in its own scene")
                     filename = "knowledge/" + owner + ".md"
@@ -2208,3 +2260,40 @@ class Engine:
                     if row["turn"] >= start and (end is None or row["turn"] <= end)
                     and (not query or query.casefold() in
                          (row["narration"] + "\n" + row["reader_text"]).casefold())]
+
+    def history_page(self, sid: str, start: int = 1, end: int | None = None,
+                     query: str = "", limit: int = 30, mode: str = "index", offset: int = 0) -> dict:
+        """Bounded history transport: index newest first; exact one-turn archive fragments."""
+        need(type(start) is int and start >= 1 and (end is None or type(end) is int and end >= start)
+             and type(limit) is int and 1 <= limit <= 100 and type(offset) is int and offset >= 0
+             and mode in ("index", "full") and isinstance(query, str),
+             "HISTORY_RANGE", "Invalid bounded history request")
+        need(mode != "full" or start == end, "HISTORY_RANGE", "Full history requires one exact turn")
+        with self._locked(sid) as (path, meta):
+            reverted = set()
+            result = []
+            for row in _backward_history(path / "history.jsonl"):
+                if row["kind"] == "rollback":
+                    reverted.add(row["reverts"])
+                    continue
+                if row["kind"] != "turn" or row["request_id"] in reverted:
+                    continue
+                if row["turn"] < start:
+                    break
+                if end is not None and row["turn"] > end:
+                    continue
+                if query and query.casefold() not in (row["narration"] + "\n" + row["reader_text"]).casefold():
+                    continue
+                if mode == "full":
+                    text = dump(row)
+                    need(offset <= len(text), "HISTORY_RANGE", "History offset outside turn")
+                    part = text[offset:offset + CHUNK_SIZE]
+                    nxt = offset + len(part)
+                    return {"turn": start, "version": meta["version"], "content": part,
+                            "offset": offset, "next_offset": nxt if nxt < len(text) else None,
+                            "total_chars": len(text)}
+                result.append({"turn": row["turn"], "participants": row["participants"]})
+                if len(result) > limit:
+                    return {"matches": result[:limit], "next_end": result[limit-1]["turn"] - 1,
+                            "version": meta["version"]}
+            return {"matches": result, "next_end": None, "version": meta["version"]}

@@ -290,8 +290,13 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
     @server.tool(annotations=read)
     async def search_v2_history(
         session_id: SessionId, start: int = 1, end: int | None = None, query: str = "",
+        limit: int = 30, mode: Literal["index", "full"] = "index", offset: int = 0,
     ) -> dict[str, Any]:
-        """Read/search complete active saved V2 scenes by turn or exact text."""
+        """File-stream: bounded exact-text search returns turn IDs; paginate with next_end.
+        To read one complete archived turn set start=end=turn, mode=full and follow next_offset.
+        Legacy mode retains original response."""
+        if engine().file_stream_enabled:
+            return await call("history_page", session_id, start, end, query, limit, mode, offset)
         return {"scenes": await call("history", session_id, start, end, query)}
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))

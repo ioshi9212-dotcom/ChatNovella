@@ -186,7 +186,10 @@ def audit(sid: str, body: dict):
 
 
 @app.get("/v2/novels/{sid}/history")
-def history(sid: str, start: int = 1, end: int | None = None, query: str = ""):
+def history(sid: str, start: int = 1, end: int | None = None, query: str = "",
+            limit: int = 30, mode: str = "index", offset: int = 0):
+    if store.file_stream_enabled:
+        return store.history_page(sid, start, end, query, limit, mode, offset)
     return {"scenes": store.history(sid, start=start, end=end, query=query)}
 
 

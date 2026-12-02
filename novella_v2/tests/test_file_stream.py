@@ -40,6 +40,7 @@ class FileStreamTest(unittest.TestCase):
     def turn(self, p, token=None):
         turn = self.fixture.turn(packet={**p, "chunk_hashes": []})
         turn.pop("chunk_hashes")
+        turn["scene_segments"] = [{"start": "", "participants": turn["participants"], "pov_access": True}]
         if token is not None:
             turn["read_token"] = token
         return turn
@@ -119,3 +120,27 @@ class FileStreamTest(unittest.TestCase):
     def test_legacy_gameplay_blocked(self):
         with self.assertRaisesRegex(EngineError, "start_v2_file_turn"):
             self.engine.prepare(self.sid, self.text, ["adrian"], "turn", self.req)
+
+    def test_closed_episode_is_not_pov_knowledge(self):
+        p = self.start()
+        self.read(p)
+        p = self.select(p, ["adrian", "silas"])
+        self.read(p)
+        p = self.seal(p)
+        token = self.read(p)[-1]["read_token"]
+        turn = self.turn(p, token)
+        turn["participants"] = ["adrian", "silas"]
+        turn["narration"] = "Адриан дома.\nЗа кадром: Сайлас спрятал ключ."
+        turn["scene_segments"] = [
+            {"start": "", "participants": ["adrian"], "pov_access": True},
+            {"start": "За кадром:", "participants": ["silas"], "pov_access": False}]
+        turn["scene_access"] = [{"character": "silas", "channel": "physical", "source": "Сайлас спрятал ключ."}]
+        turn["events"] = [{"text": "Сайлас спрятал ключ.", "participants": ["silas"], "source": "Сайлас спрятал ключ."}]
+        turn["knowledge"] = [{"owner": "pov", "fact": "Сайлас спрятал ключ.", "source": "Сайлас спрятал ключ."}]
+        with self.assertRaisesRegex(EngineError, "accessible"):
+            self.engine.commit(self.sid, turn)
+        turn["knowledge"][0]["owner"] = "silas"
+        self.assertTrue(self.engine.commit(self.sid, turn)["saved"])
+        page = self.engine.history_page(self.sid, query="спрятал")
+        self.assertEqual(page["matches"][0]["turn"], 1)
+        self.assertIn("спрятал ключ", self.engine.history_page(self.sid, 1, 1, mode="full")["content"])
