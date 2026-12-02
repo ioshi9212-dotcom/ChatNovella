@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import shutil
 
 from .engine import (CHUNK_SIZE, LEGACY_MODE, EngineError, atomic, chunks, digest, dump,
                      need, validate_state, validate_relations, _recent_turns,
@@ -10,30 +11,53 @@ from .engine import (CHUNK_SIZE, LEGACY_MODE, EngineError, atomic, chunks, diges
 from . import hooks as story_hooks, threads as open_threads
 
 
+def chunk_path(path, packet, index):
+    return path / "system" / "file_stream" / packet["id"] / (packet["hashes"][index] + ".txt")
+
+
+def verify_snapshot(path, packet):
+    for index, expected in enumerate(packet["hashes"]):
+        target = chunk_path(path, packet, index)
+        need(target.is_file() and digest(target.read_bytes().decode("utf-8")) == expected,
+             "PACKET_CHANGED", "A file-stream snapshot chunk changed")
+
+
 def _append(engine, path, packet, documents, reset=False):
-    """Append exact UTF-8 file fragments; keep previously read indexes stable."""
-    payload = "" if reset else engine._read(path, "system/packet.json")
-    pos = len(payload.encode("utf-8"))
+    """Keep immutable chunks independently; append metadata only, never reread old text."""
+    if reset:
+        shutil.rmtree(path / "system" / "file_stream", ignore_errors=True)
     for name, text in documents:
         parts = chunks(text)
+        file_hash = digest(text)
         for index, part in enumerate(parts):
             size = len(part.encode("utf-8"))
-            packet["offsets"].append([pos, size])
+            packet["offsets"].append([0, size])
             packet["hashes"].append(digest(part))
             packet["documents"].append({"file": name, "file_chunk": index,
-                                        "file_chunks": len(parts), "file_sha256": digest(text)})
-            payload += part
-            pos += size
-    atomic(path / "system/packet.json", payload)
-    packet["sha256"] = digest(payload)
-    packet["packet_stamp"] = engine._packet_stamp(path)
+                                        "file_chunks": len(parts), "file_sha256": file_hash})
+            target = chunk_path(path, packet, len(packet["hashes"]) - 1)
+            if not target.is_file() or digest(target.read_bytes().decode("utf-8")) != digest(part):
+                atomic(target, part)
+    packet["sha256"] = digest(dump(packet["hashes"]))
+
+
+def check_reminder(engine, meta, packet):
+    target = engine.instructions / "author_reminder.md"
+    actual = (digest(target.read_bytes().decode("utf-8"))
+              if (meta["turn"] + 1) % 3 == 0 and target.is_file() else None)
+    need(actual == packet.get("author_reminder_sha256"), "RULES_VERSION_CHANGED",
+         "Author reminder changed; resume with same request ID")
 
 
 def _manifest(engine, packet, meta, reused=False):
     result = engine._manifest(packet, meta["audit_due"], reused)
     result["file_stream"] = True
+    result.pop("chunk_hashes", None)
+    result.pop("sha256", None)
     result["documents"] = packet["documents"]
     result["ready_to_write"] = packet["phase"] == "stream_skin" and result["all_chunks_read"]
+    if result["ready_to_write"]:
+        result["read_token"] = packet["read_token"]
     return result
 
 
@@ -43,11 +67,12 @@ def _check(engine, path, meta, packet_id, request_id):
          packet["id"] == packet_id and packet["version"] == meta["version"],
          "PACKET_EXPIRED", "Resume the current file stream")
     need(packet["request_id"] == request_id, "REQUEST_ID_MISMATCH", "Use original request")
-    need(not engine.scene_context_enabled and not engine.scene_review_enabled,
+    need(engine.file_stream_enabled and not engine.scene_context_enabled and not engine.scene_review_enabled,
          "STREAM_MODE", "File stream requires collector and strict review disabled")
-    need((path / "system/packet.json").is_file() and
-         packet["packet_stamp"] == engine._packet_stamp(path),
-         "PACKET_CHANGED", "Stored file stream changed")
+    need((path / "system" / "file_stream" / packet["id"]).is_dir(),
+         "PACKET_CHANGED", "File snapshots missing")
+    if packet["phase"] == "stream_skin":
+        check_reminder(engine, meta, packet)
     need(packet["source_signature"] == engine._source_signature(
          path, set(packet["participants"]) - set(packet["new_characters"]), "turn"),
          "SOURCE_CHANGED", "A source changed; restart the turn")
@@ -61,7 +86,7 @@ def _check(engine, path, meta, packet_id, request_id):
 def start(engine, sid, reader_text, request_id):
     need(isinstance(reader_text, str) and isinstance(request_id, str)
          and 1 <= len(request_id) <= 100, "INPUT_TEXT", "Invalid reader input or request")
-    need(not engine.scene_context_enabled and not engine.scene_review_enabled,
+    need(engine.file_stream_enabled and not engine.scene_context_enabled and not engine.scene_review_enabled,
          "STREAM_MODE", "File stream requires collector and strict review disabled")
     with engine._locked(sid) as (path, meta):
         if _seen_request(meta, request_id):
@@ -77,7 +102,9 @@ def start(engine, sid, reader_text, request_id):
         if old and old.get("file_stream") and old["request_id"] == request_id:
             need(old["reader_text"] == reader_text, "REQUEST_REUSED", "Reader input changed")
             try:
-                return _manifest(engine, _check(engine, path, meta, old["id"], request_id), meta, True)
+                current = _check(engine, path, meta, old["id"], request_id)
+                verify_snapshot(path, current)
+                return _manifest(engine, current, meta, True)
             except EngineError as exc:
                 if exc.code not in {"PACKET_EXPIRED", "PACKET_CHANGED", "SOURCE_CHANGED",
                                     "RULES_VERSION_CHANGED", "SKIN_VERSION_CHANGED"}:
@@ -129,10 +156,10 @@ def start(engine, sid, reader_text, request_id):
 def participants(engine, sid, packet_id, request_id, ids, proposals=None):
     with engine._locked(sid) as (path, meta):
         p = _check(engine, path, meta, packet_id, request_id)
-        need(p["phase"] in ("stream_world", "stream_characters"),
-             "STREAM_PHASE", "Select characters before Skin Builder")
+        need(p["phase"] in ("stream_world", "stream_characters", "stream_skin"),
+             "STREAM_PHASE", "Select characters in an active turn")
         cast = engine._cast(path)
-        need(isinstance(ids, list) and len(ids) == len(set(ids)), "PARTICIPANTS", "Unique IDs")
+        need(isinstance(ids, list) and all(isinstance(i, str) for i in ids) and len(ids) == len(set(ids)), "PARTICIPANTS", "Unique IDs")
         proposed = engine._character_proposals(proposals, cast)
         need(set(proposed) <= set(ids), "CHARACTER_PROPOSALS", "Select proposed characters")
         need(set(ids) <= cast | set(proposed) | set(p["new_characters"]),
@@ -144,6 +171,15 @@ def participants(engine, sid, packet_id, request_id, ids, proposals=None):
         first = p["phase"] == "stream_world"
         if not first and not new:
             return _manifest(engine, p, meta, True)
+        if p["phase"] == "stream_skin":
+            # Discard only the artistic tail; preserve all world and previous NPC reads.
+            boundary = p["artistic_start"]
+            for key in ("documents", "hashes", "offsets"):
+                p[key] = p[key][:boundary]
+            p["received"] = [i for i in p["received"] if i < boundary]
+            p["skin_chunk_start"] = None
+            p.pop("read_token", None)
+            p["phase"] = "stream_characters"
         need(len(p["received"]) == len(p["hashes"]), "PACKET_INCOMPLETE",
              "Read every current full-text chunk before selecting additional participants")
         p["new_characters"].update(proposed)
@@ -184,12 +220,16 @@ def seal(engine, sid, packet_id, request_id, story_plan=None):
         need(p["phase"] == "stream_characters" and len(p["received"]) == len(p["hashes"]),
              "PACKET_INCOMPLETE", "Read POV and all selected cards and knowledge first")
         p["story_plan"] = plan
+        p["artistic_start"] = len(p["hashes"])
+        p["author_reminder_sha256"] = None
         reminder_path = engine.instructions / "author_reminder.md"
         if (meta["turn"] + 1) % 3 == 0 and reminder_path.is_file():
             reminder = engine._read(engine.instructions, "author_reminder.md")
+            p["author_reminder_sha256"] = digest(reminder)
             _append(engine, path, p, [("author_reminder.md", reminder)])
         p["skin_chunk_start"] = len(p["hashes"])
         p["phase"] = "stream_skin"
+        p["read_token"] = secrets.token_hex(24)
         _append(engine, path, p, [("skin_builder.md", engine._read(engine.instructions, "skin_builder.md"))])
         atomic(path / "system/meta.json", dump(meta))
         return _manifest(engine, p, meta)

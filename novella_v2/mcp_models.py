@@ -161,7 +161,8 @@ class Turn(Model):
     request_id: RequestId
     expected_version: Version
     packet_id: str
-    chunk_hashes: list[Checksum]
+    chunk_hashes: list[Checksum] | None = None
+    read_token: str | None = None
     reader_text: str
     narration: Annotated[str, Field(min_length=1, max_length=120_000)]
     participants: list[str]

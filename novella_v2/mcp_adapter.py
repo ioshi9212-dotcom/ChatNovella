@@ -164,6 +164,8 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
             return await run_in_threadpool(file_stream.start, engine(), session_id, reader_text, request_id)
         except EngineError as exc:
             raise ToolError(f"{exc.code}: {exc}") from None
+        except (HookProblem, ThreadProblem, ValueError, TypeError, KeyError) as exc:
+            raise ToolError(f"INVALID_VALUE: {exc}") from None
 
     @server.tool(annotations=repeat)
     async def select_v2_file_participants(
@@ -172,13 +174,15 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
     ) -> dict[str, Any]:
         """After full world reading, select possible participants of the NEW scene.
         Read POV plus complete cards and knowledge. Add other NPCs with this same tool;
-        only new files are appended. No compiled context. Empty list is valid for POV alone."""
+        only new files are appended. After sealing, adding a new NPC invalidates only the artistic tail; seal again. Empty list is valid for POV alone."""
         try:
             return await run_in_threadpool(file_stream.participants, engine(), session_id,
                 packet_id, request_id, participants,
                 [row.model_dump() for row in new_characters] if new_characters is not None else None)
-        except (EngineError, HookProblem, ThreadProblem) as exc:
-            raise ToolError(str(exc)) from None
+        except EngineError as exc:
+            raise ToolError(f"{exc.code}: {exc}") from None
+        except (HookProblem, ThreadProblem, ValueError, TypeError, KeyError) as exc:
+            raise ToolError(f"INVALID_VALUE: {exc}") from None
 
     @server.tool(annotations=repeat)
     async def seal_v2_file_turn(
@@ -186,12 +190,14 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
         story_plan: StoryPlan | None = None,
     ) -> dict[str, Any]:
         """After full participant reading, append Skin Builder last.
-        Read every remaining full-text chunk. Write only when ready_to_write=true."""
+        Read every remaining full-text chunk. Write only when ready_to_write=true. Save using read_token, not chunk_hashes."""
         try:
             return await run_in_threadpool(file_stream.seal, engine(), session_id, packet_id,
                 request_id, story_plan.model_dump() if story_plan is not None else None)
-        except (EngineError, HookProblem, ThreadProblem) as exc:
-            raise ToolError(str(exc)) from None
+        except EngineError as exc:
+            raise ToolError(f"{exc.code}: {exc}") from None
+        except (HookProblem, ThreadProblem, ValueError, TypeError, KeyError) as exc:
+            raise ToolError(f"INVALID_VALUE: {exc}") from None
 
     @server.tool(annotations=repeat)
     async def prepare_v2_context(

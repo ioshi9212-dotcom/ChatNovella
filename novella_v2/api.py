@@ -11,13 +11,16 @@ from .engine import Engine, EngineError
 from . import file_stream
 from .mcp_adapter import build_mcp
 
-# Experimental branch: two stages by default for the running API.
-# Direct Engine fixtures and explicit legacy deployments retain their old mode.
+# File stream is the default in this branch; explicit legacy/collector modes remain for rollback.
 context_mode = os.getenv("CHATNOVELLA_V2_SCENE_CONTEXT", "0").strip().lower()
 if context_mode not in {"0", "1", "false", "true", "off", "on"}:
     raise ValueError("CHATNOVELLA_V2_SCENE_CONTEXT must be 0 or 1")
+stream_mode = os.getenv("CHATNOVELLA_V2_FILE_STREAM", "0" if context_mode in {"1", "true", "on"} else "1").strip().lower()
+if stream_mode not in {"0", "1", "false", "true", "off", "on"}:
+    raise ValueError("CHATNOVELLA_V2_FILE_STREAM must be 0 or 1")
 store = Engine(os.getenv("CHATNOVELLA_V2_DATA_DIR", "./.novella_v2_data"),
-               scene_context_enabled=context_mode in {"1", "true", "on"})
+               scene_context_enabled=context_mode in {"1", "true", "on"},
+               file_stream_enabled=stream_mode in {"1", "true", "on"})
 mcp = build_mcp(lambda: store)
 mcp_app = mcp.streamable_http_app()
 

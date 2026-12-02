@@ -397,7 +397,7 @@ def _speech_knowledge_flags(novel: str, scene: str, relationships: dict) -> list
 class Engine:
     def __init__(self, root: str | Path, instructions: str | Path | None = None,
                  *, scene_review_enabled: bool | None = None,
-                 scene_context_enabled: bool = False):
+                 scene_context_enabled: bool = False, file_stream_enabled: bool = False):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.instructions = Path(instructions or Path(__file__).parent)
@@ -408,6 +408,9 @@ class Engine:
             scene_review_enabled = value in {"1", "true", "on"}
         self.scene_review_enabled = scene_review_enabled
         self.scene_context_enabled = scene_context_enabled
+        self.file_stream_enabled = file_stream_enabled
+        if file_stream_enabled and (scene_context_enabled or scene_review_enabled):
+            raise ValueError('File stream is incompatible with Collector or strict Review')
 
     def _dir(self, sid: str) -> Path:
         need(bool(SESSION.fullmatch(sid)), "INVALID_SESSION", "Invalid session id")
@@ -1009,6 +1012,8 @@ class Engine:
         need(isinstance(reader_text, str), "INPUT_TEXT", "Reader input must be text")
         need(request_id is None or (isinstance(request_id, str) and
              1 <= len(request_id) <= 100), "REQUEST_ID", "Invalid request id")
+        need(not (kind == "turn" and self.file_stream_enabled), "FILE_STREAM_REQUIRED",
+             "Use start_v2_file_turn for ordinary scenes")
         collect = kind == "turn" and self.scene_context_enabled
         mode = CONTEXT_MODE if collect else LEGACY_MODE
         need(not collect or request_id is not None, "REQUEST_ID", "Collector requires a stable request id")
@@ -1286,6 +1291,8 @@ class Engine:
             need(packet is not None and packet["id"] == packet_id and
                  packet["version"] == meta["version"], "PACKET_EXPIRED",
                  "Prepare fresh context only if this packet actually expired")
+            need(not self.file_stream_enabled or packet["kind"] != "turn" or packet.get("file_stream"),
+                 "FILE_STREAM_REQUIRED", "Old gameplay packet disabled")
             need(type(index) is int and 0 <= index < len(packet["offsets"]),
                  "CHUNK_INDEX", "Invalid chunk index")
             need(packet.get("instructions_mode") in (LEGACY_MODE, CONTEXT_MODE) and
@@ -1299,9 +1306,15 @@ class Engine:
                 need(digest(self._read(self.instructions, "skin_builder.md")) == packet["skin_sha256"],
                      "SKIN_VERSION_CHANGED", "Skin Builder changed; prepare fresh context")
             offset, length = packet["offsets"][index]
-            with (path / "system/packet.json").open("rb") as handle:
-                handle.seek(offset)
-                fragment_bytes = handle.read(length)
+            if packet.get("file_stream"):
+                from .file_stream import chunk_path
+                target = chunk_path(path, packet, index)
+                need(target.is_file(), "PACKET_EXPIRED", "File snapshot missing; restart with same request")
+                fragment_bytes = target.read_bytes()
+            else:
+                with (path / "system/packet.json").open("rb") as handle:
+                    handle.seek(offset)
+                    fragment_bytes = handle.read(length)
             need(len(fragment_bytes) == length and
                  sha256(fragment_bytes).hexdigest() == packet["hashes"][index],
                  "CHUNK_HASH", "Stored context packet has changed")
@@ -1311,20 +1324,23 @@ class Engine:
                 atomic(path / "system/meta.json", dump(meta))
             unread = [i for i in range(len(packet["hashes"]))
                       if i not in packet["received"]]
+            ready = bool(packet.get("file_stream") and packet.get("phase") == "stream_skin" and not unread)
             return {"index": index, "content": fragment,
+                     **({"read_token": packet["read_token"]} if ready else {}),
                      **(packet["documents"][index] if packet.get("file_stream") else {}),
                      "ready_to_write": bool(packet.get("file_stream") and
                          packet.get("phase") == "stream_skin" and not unread),
                      "phase": ("skin_builder" if packet.get("skin_chunk_start") is not None
                                and index >= packet["skin_chunk_start"] else packet.get("phase", "context")),
-                    "sha256": packet["hashes"][index],
+                    **({} if packet.get("file_stream") else {"sha256": packet["hashes"][index]}),
                     "chunk_count": len(packet["hashes"]), "packet_id": packet_id,
                     "next_chunk_index": unread[0] if unread else None,
                     "unread_chunk_indices": unread,
                     "all_chunks_read": not unread}
 
     @staticmethod
-    def _receipt(meta: dict, packet_id: str, hashes: list[str], kind: str) -> dict:
+    def _receipt(meta: dict, packet_id: str, hashes: list[str] | None, kind: str,
+                 read_token: str | None = None) -> dict:
         p = meta.get("packet")
         need(p is not None and p["id"] == packet_id and
              p["version"] == meta["version"] and p["kind"] == kind,
@@ -1333,8 +1349,12 @@ class Engine:
              "PACKET_EXPIRED", "Prepare fresh context in the new reading order")
         need(not p.get("file_stream") or p.get("phase") == "stream_skin",
              "STREAM_PHASE", "Read final Skin Builder before saving")
-        need(hashes == p["hashes"] and
-             set(p["received"]) == set(range(len(p["hashes"]))),
+        if p.get("file_stream"):
+            need(read_token == p.get("read_token") and bool(read_token),
+                 "STREAM_RECEIPT", "Use current read_token from the final full-text chunk")
+        else:
+            need(hashes == p["hashes"], "PACKET_INCOMPLETE", "Legacy chunk hashes differ")
+        need(set(p["received"]) == set(range(len(p["hashes"]))),
              "PACKET_INCOMPLETE", "Read and verify all 36000-character chunks")
         return p
 
@@ -1612,11 +1632,11 @@ class Engine:
                     "skin_sha256": actual_sha, "narration_sha256": digest(narration)}
 
     def commit(self, sid: str, data: dict) -> dict:
-        required = {"request_id", "expected_version", "packet_id", "chunk_hashes",
+        required = {"request_id", "expected_version", "packet_id",
                     "reader_text", "narration", "participants", "state",
                     "knowledge", "events", "relations"}
         need(isinstance(data, dict) and required <= set(data) and
-             set(data) <= required | {"thread_updates", "hook_updates", "scene_access",
+             set(data) <= required | {"chunk_hashes", "read_token", "scene_segments", "thread_updates", "hook_updates", "scene_access",
                                        "new_character_evidence"},
              "TURN_FIELDS", "Turn payload has fixed storage fields")
         req = data["request_id"]
@@ -1644,12 +1664,18 @@ class Engine:
             self._version(meta, data["expected_version"])
             need(meta["approved"] and not meta["audit_due"], "AUDIT_GATE",
                  "Approval or audit required")
-            packet = self._receipt(meta, data["packet_id"], data["chunk_hashes"], "turn")
+            packet = self._receipt(meta, data["packet_id"], data.get("chunk_hashes"), "turn", data.get("read_token"))
+            need(not self.file_stream_enabled or packet.get("file_stream"), "FILE_STREAM_REQUIRED",
+                 "Legacy prepared turns are disabled in file-stream mode")
             self._director_gate(path, packet)
             need(packet.get("director_version") == meta["version"], "DIRECTOR_REQUIRED",
                  "Prepare a new director-bound packet before saving")
-            need(packet.get("packet_stamp") == self._packet_stamp(path),
-                 "PACKET_CHANGED", "Prepared context bytes changed before commit")
+            if packet.get("file_stream"):
+                from .file_stream import verify_snapshot
+                verify_snapshot(path, packet)
+            else:
+                need(packet.get("packet_stamp") == self._packet_stamp(path),
+                     "PACKET_CHANGED", "Prepared context bytes changed before commit")
             need(packet.get("request_id") is None or
                  packet["request_id"] == req, "REQUEST_ID_MISMATCH",
                  "Prepared request ID and committed request ID differ")
@@ -1669,6 +1695,9 @@ class Engine:
                  "RULES_VERSION_CHANGED", "Rules changed; prepare and read the fresh packet")
             need(packet.get("scene_review_enabled") == self.scene_review_enabled,
                  "REVIEW_MODE_CHANGED", "Prepare fresh context for the current review mode")
+            if packet.get("file_stream"):
+                from .file_stream import check_reminder
+                check_reminder(self, meta, packet)
             if self.scene_review_enabled and (scene_preflight.is_formatted_builder(skin)
                                                or packet.get("new_characters")):
                 receipt = meta.get("scene_review") or {}

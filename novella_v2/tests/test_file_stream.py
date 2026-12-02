@@ -13,6 +13,7 @@ class FileStreamTest(unittest.TestCase):
         self.addCleanup(self.fixture.doCleanups)
         self.engine = self.fixture.engine
         self.engine.scene_review_enabled = False
+        self.engine.file_stream_enabled = True
         self.sid = self.fixture.sid
         self.req = "req-1"
         self.text = "Привет"
@@ -25,7 +26,7 @@ class FileStreamTest(unittest.TestCase):
         for index in packet["unread_chunk_indices"]:
             row = self.engine.read_chunk(self.sid, packet["packet_id"], index)
             self.assertLessEqual(len(row["content"]), CHUNK_SIZE)
-            self.assertEqual(digest(row["content"]), row["sha256"])
+            self.assertNotIn("sha256", row)
             self.assertEqual(row["file"], packet["documents"][index]["file"])
             result.append(row)
         return result
@@ -35,6 +36,13 @@ class FileStreamTest(unittest.TestCase):
 
     def seal(self, p):
         return file_stream.seal(self.engine, self.sid, p["packet_id"], self.req)
+
+    def turn(self, p, token=None):
+        turn = self.fixture.turn(packet={**p, "chunk_hashes": []})
+        turn.pop("chunk_hashes")
+        if token is not None:
+            turn["read_token"] = token
+        return turn
 
     def test_full_order_resume_incremental_selection_and_commit(self):
         p = self.start()
@@ -61,7 +69,7 @@ class FileStreamTest(unittest.TestCase):
         self.assertFalse(q["ready_to_write"])
         last = self.read(q)[-1]
         self.assertTrue(last["ready_to_write"])
-        turn = self.fixture.turn(packet=q)
+        turn = self.turn(q, last["read_token"])
         result = self.engine.commit(self.sid, turn)
         self.assertTrue(result["saved"])
         self.assertTrue(self.start()["already_committed_duplicate"])
@@ -74,9 +82,9 @@ class FileStreamTest(unittest.TestCase):
         p = self.select(p, ["adrian"])
         with self.assertRaises(EngineError):
             self.seal(p)
-        self.read(p)
+        last = self.read(p)[-1]
         with self.assertRaises(EngineError):
-            self.engine.commit(self.sid, self.fixture.turn(packet=p))
+            self.engine.commit(self.sid, self.turn(p, last.get("read_token")))
 
     def test_new_scene_selection_is_not_previous_cast(self):
         p = self.start()
@@ -89,3 +97,25 @@ class FileStreamTest(unittest.TestCase):
         self.read(p)
         with self.assertRaises(EngineError):
             self.engine.commit(self.sid, self.fixture.turn(packet=p))
+
+    def test_reopen_skin_only_and_reject_old_receipt(self):
+        p = self.start()
+        self.read(p)
+        p = self.select(p, ["adrian"])
+        self.read(p)
+        sealed = self.seal(p)
+        token = self.read(sealed)[-1]["read_token"]
+        reopened = self.select(sealed, ["silas"])
+        self.assertEqual([reopened["documents"][i]["file"] for i in reopened["unread_chunk_indices"]],
+                         ["characters/silas.md", "knowledge/silas.md"])
+        self.read(reopened)
+        sealed = self.seal(reopened)
+        new_token = self.read(sealed)[-1]["read_token"]
+        self.assertNotEqual(token, new_token)
+        with self.assertRaises(EngineError):
+            self.engine.commit(self.sid, self.turn(sealed, token))
+        self.assertTrue(self.engine.commit(self.sid, self.turn(sealed, new_token))["saved"])
+
+    def test_legacy_gameplay_blocked(self):
+        with self.assertRaisesRegex(EngineError, "start_v2_file_turn"):
+            self.engine.prepare(self.sid, self.text, ["adrian"], "turn", self.req)
