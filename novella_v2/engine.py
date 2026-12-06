@@ -445,9 +445,9 @@ class Engine:
         self.root.mkdir(parents=True, exist_ok=True)
         self.instructions = Path(instructions or Path(__file__).parent)
         if scene_review_enabled is None:
-            value = os.getenv("CHATNOVELLA_V2_SCENE_REVIEW", "0").strip().lower()
+            value = os.getenv("CHATNOVELLA_V3_SCENE_REVIEW", "0").strip().lower()
             if value not in {"0", "1", "false", "true", "off", "on"}:
-                raise ValueError("CHATNOVELLA_V2_SCENE_REVIEW must be 0 or 1")
+                raise ValueError("CHATNOVELLA_V3_SCENE_REVIEW must be 0 or 1")
             scene_review_enabled = value in {"1", "true", "on"}
         self.scene_review_enabled = scene_review_enabled
         self.scene_context_enabled = scene_context_enabled
@@ -649,7 +649,7 @@ class Engine:
                 result["story_memory_warnings"] = story_memory_warnings
                 result["story_memory_instruction"] = (
                     "Canon saved. After approval, recover deferred story memory "
-                    "from original using backfill_v2_hooks; do not recreate the novel.")
+                    "from original using backfill_v3_hooks; do not recreate the novel.")
             return result
         except Exception:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -657,8 +657,9 @@ class Engine:
 
     def status(self, sid: str) -> dict:
         with self._locked(sid) as (_, meta):
-            return {k: meta[k] for k in
-                    ("session_id", "version", "turn", "approved", "canon_hash", "audit_due")}
+            return {**{k: meta[k] for k in
+                    ("session_id", "version", "turn", "approved", "canon_hash", "audit_due")},
+                    "novel_hash": meta["novel_hash"]}
 
     def approve(self, sid: str, expected_version: int, canon_hash: str,
                 confirmation: str) -> dict:
@@ -1030,7 +1031,7 @@ class Engine:
         need(request_id is None or (isinstance(request_id, str) and
              1 <= len(request_id) <= 100), "REQUEST_ID", "Invalid request id")
         need(not (kind == "turn" and self.file_stream_enabled), "FILE_STREAM_REQUIRED",
-             "Use start_v2_file_turn for ordinary scenes")
+             "Use start_v3_file_turn for ordinary scenes")
         collect = kind == "turn" and self.scene_context_enabled
         mode = CONTEXT_MODE if collect else LEGACY_MODE
         need(not collect or request_id is not None, "REQUEST_ID", "Collector requires a stable request id")
