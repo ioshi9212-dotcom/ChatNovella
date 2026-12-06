@@ -11,16 +11,10 @@ from .engine import Engine, EngineError
 from . import file_stream
 from .mcp_adapter import build_mcp
 
-# File stream is the default in this branch; explicit legacy/collector modes remain for rollback.
-context_mode = os.getenv("CHATNOVELLA_V3_SCENE_CONTEXT", "0").strip().lower()
-if context_mode not in {"0", "1", "false", "true", "off", "on"}:
-    raise ValueError("CHATNOVELLA_V3_SCENE_CONTEXT must be 0 or 1")
-stream_mode = os.getenv("CHATNOVELLA_V3_FILE_STREAM", "0" if context_mode in {"1", "true", "on"} else "1").strip().lower()
-if stream_mode not in {"0", "1", "false", "true", "off", "on"}:
-    raise ValueError("CHATNOVELLA_V3_FILE_STREAM must be 0 or 1")
+# V3 has a single ordinary-turn protocol. Never select legacy modes.
 store = Engine(os.getenv("CHATNOVELLA_V3_DATA_DIR", "./.novella_v3_data"),
-               scene_context_enabled=context_mode in {"1", "true", "on"},
-               file_stream_enabled=stream_mode in {"1", "true", "on"})
+               scene_context_enabled=False, scene_review_enabled=False,
+               file_stream_enabled=True)
 mcp = build_mcp(lambda: store)
 mcp_app = mcp.streamable_http_app()
 
@@ -104,12 +98,6 @@ def add_character(sid: str, body: dict):
                                body["display"], body["established_text"])
 
 
-@app.get("/v3/novels/{sid}/director")
-def director(sid: str):
-    """Read director-only open obligations BEFORE choosing participants."""
-    return store.director_brief(sid)
-
-
 @app.post("/v3/novels/{sid}/hooks/backfill")
 def hooks_backfill(sid: str, body: dict):
     return store.backfill_hooks(
@@ -146,27 +134,6 @@ def read_chunk(sid: str, packet_id: str, index: int):
     return store.read_chunk(sid, packet_id, index)
 
 
-@app.post("/v3/novels/{sid}/scene-context")
-def submit_scene_context(sid: str, body: dict):
-    return store.submit_scene_context(
-        sid, body["expected_version"], body["packet_id"], body["request_id"],
-        body["chunk_hashes"], body["scene_context"], body["participants"],
-        body.get("story_plan"), body.get("new_characters"))
-
-
-@app.get("/v3/scene-review-manifest")
-def review_manifest():
-    return store.scene_review_manifest()
-
-
-@app.post("/v3/novels/{sid}/review")
-def review(sid: str, body: dict):
-    return store.review_scene(
-        sid, body["expected_version"], body["packet_id"], body["request_id"],
-        body["skin_sha256"], body["narration"], body["checks"],
-        body.get("rule_checks"))
-
-
 @app.post("/v3/novels/{sid}/turns")
 def commit(sid: str, body: dict):
     return store.commit(sid, body)
@@ -193,5 +160,5 @@ def history(sid: str, start: int = 1, end: int | None = None, query: str = "",
     return {"scenes": store.history(sid, start=start, end=end, query=query)}
 
 
-# Register REST routes before mounting the V2 MCP adapter.
+# Register REST routes before mounting the V3 MCP adapter.
 app.mount("/", mcp_app)
