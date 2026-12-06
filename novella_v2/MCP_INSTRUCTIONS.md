@@ -29,9 +29,7 @@ Ordinary turn only:
 ## Canon and durable memory
 
 
-New setup: preserve complete original verbatim with ordered unique anchors or
-contiguous Unicode ranges, stable English IDs and canon-supported directed
-relationships. Omit initial_threads/initial_hooks. prepare_v3_context(kind=canon),
+New setup: save the complete original verbatim as both original.txt and novel.md, with stable English IDs in names and canon-supported directed relationships. No blocks, anchors or separate cards. Omit initial_threads/initial_hooks. prepare_v3_context(kind=canon),
 read all chunks, show full proposed canon; explicit reader approval of exact
 canon_hash before opening or play. After approval seed real author hooks/arcs
 via backfill_v3_hooks (origin_turn=0, exact source, arc_repairs if needed).
