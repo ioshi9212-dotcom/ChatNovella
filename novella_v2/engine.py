@@ -29,7 +29,7 @@ from . import scene_preflight
 CHUNK_SIZE = 36_000  # Unicode code points, not UTF-8 bytes
 CONTEXT_MODE = "collector_then_director_v1"
 LEGACY_MODE = "rules_first_skin_last_per_turn"
-SESSION = re.compile(r"^NV2_[0-9a-f]{24}$")
+SESSION = re.compile(r"^NV3_[0-9a-f]{24}$")
 IDENT = re.compile(r"^[a-z][a-z0-9_]{1,49}$")
 STATE_KEYS = {"turn", "datetime", "location", "pov", "present", "remote", "objects", "unfinished"}
 ACTOR_KEYS = {"position", "clothing", "footwear", "items", "physical", "unfinished"}
@@ -171,7 +171,7 @@ def remove_character_file(path: Path, name: str) -> None:
 
 def safe_rel(name: str) -> bool:
     return (name in {"state.md", "relationships.md", "timeline.md", "history.jsonl",
-                     "system/audit.jsonl", "system/memory_views.json", "novel.md", "open_threads.md", "hooks.md"}
+                     "system/audit.jsonl", "system/memory_views.json", "system/cast.json", "novel.md", "open_threads.md", "hooks.md"}
             or bool(re.fullmatch(r"(?:characters|knowledge)/[a-z][a-z0-9_]{1,49}\.md", name)))
 
 
@@ -514,7 +514,7 @@ class Engine:
 
     @staticmethod
     def _cast(path: Path) -> set[str]:
-        return {p.stem for p in (path / "characters").glob("*.md")
+        return {p.stem for p in (path / "knowledge").glob("*.md")
                 if p.stem != "pov" and IDENT.fullmatch(p.stem)}
 
     def _recover(self, path: Path, meta: dict) -> dict:
@@ -592,47 +592,8 @@ class Engine:
         for name in names:
             if name != "pov":
                 slug(name)
-        need(isinstance(blocks, list) and bool(blocks), "SOURCE_BLOCKS",
-             "Exact source positions or unique text anchors are required")
-        if all(isinstance(row, dict) and set(row) == {"anchor", "target"}
-               for row in blocks):
-            offsets = []
-            for row in blocks:
-                anchor = row["anchor"]
-                need(isinstance(anchor, str) and bool(anchor) and original.count(anchor) == 1,
-                     "SOURCE_ANCHOR", "Each anchor must occur exactly once in the original")
-                offsets.append(original.index(anchor))
-            need(offsets[0] == 0 and offsets == sorted(set(offsets)),
-                 "SOURCE_ANCHOR", "Anchors must start at character zero and follow source order")
-            blocks = [{"start":offsets[i],
-                       "end":offsets[i + 1] if i + 1 < len(offsets) else len(original),
-                       "target":row["target"]} for i, row in enumerate(blocks)]
-        partitions: dict[str, list[str]] = {"novel": [], "pov": []}
-        for name in names:
-            partitions[name] = []
-        position = 0
-        for block in blocks:
-            need(isinstance(block, dict) and set(block) == {"start", "end", "target"},
-                 "SOURCE_BLOCK", "Each block needs start, end and target only")
-            start, end, target = block["start"], block["end"], block["target"]
-            need(type(start) is int and type(end) is int and start == position and
-                 start < end <= len(original) and target in partitions, "SOURCE_COVERAGE",
-                 "Blocks must exactly partition original in order without gaps/overlaps")
-            partitions[target].append(original[start:end])
-            position = end
-        need(position == len(original), "SOURCE_COVERAGE",
-             "Every single character of the original must be assigned")
-        need(isinstance(genre_answers or {}, dict) and all(isinstance(k, str) and
-             isinstance(v, str) for k, v in (genre_answers or {}).items()),
-             "GENRE_ANSWERS", "Genre settings must be plain text")
-        cast_text = "\n## Персонажи (постоянные имена файлов)\n" + "".join(
-            "- " + name + " — " + display.strip() + "\n"
-            for name, display in names.items())
-        extra = ("\n## Утверждаемые настройки жанров\n" +
-                 "".join("- " + k + ": " + v + "\n"
-                         for k, v in (genre_answers or {}).items())) if genre_answers else ""
-        novel = NOVEL_RULE + "\n## Авторская анкета (дословные фрагменты)\n" + \
-                "".join(partitions["novel"]) + "\n" + cast_text + extra
+        need("pov" in names, "CAST_NAMES", "Register POV and every known NPC")
+        novel = original
         candidate_relations = validate_relations(
             relationships or {"npc_to_pov": {}, "npc_to_npc": {}}, set(names) - {"pov"})
         # Plot memory is derived from canon, not a prerequisite for saving it.
@@ -656,7 +617,7 @@ class Engine:
         except (story_hooks.HookProblem, TypeError, KeyError) as exc:
             story_memory_warnings.append({"field": "initial_hooks",
                                           "detail": str(exc)})
-        sid = "NV2_" + secrets.token_hex(12)
+        sid = "NV3_" + secrets.token_hex(12)
         tmp = Path(tempfile.mkdtemp(prefix=".new-", dir=self.root))
         try:
             files = {"original.txt": original, "novel.md": novel,
@@ -665,15 +626,13 @@ class Engine:
                      "timeline.md": "# Хронология\n",
                      "open_threads.md": initial_open_threads,
                      "hooks.md": initial_hook_ledger,
-                     "history.jsonl": "", "system/audit.jsonl": ""}
-            for name in set(names) | ({"pov"} if partitions["pov"] else set()):
-                files["characters/" + name + ".md"] = CHARACTER_RULE + "".join(partitions[name])
+                     "history.jsonl": "", "system/audit.jsonl": "",
+                     "system/cast.json": dump(names)}
+            for name in names:
                 files["knowledge/" + name + ".md"] = "# Новые знания: " + name + "\n"
-            files["knowledge/pov.md"] = "# Новые знания: pov\n"
             for name, content in files.items():
                 atomic(tmp / name, content)
-            canon_hash = digest(novel + "\n" + "".join(
-                files["characters/" + name + ".md"] for name in sorted(names)))
+            canon_hash = digest(novel)
             meta = {"session_id": sid, "version": 1, "turn": 0, "approved": False,
                     "canon_hash": canon_hash, "original_hash": digest(original),
                     "novel_hash": digest(novel),
@@ -681,9 +640,7 @@ class Engine:
                     "relationship_file_hash": digest(files["relationships.md"]),
                     "hook_file_hash": digest(initial_hook_ledger),
                     "first_seen": {},
-                    "card_hashes": {name: digest(files["characters/" + name + ".md"])
-                                    for name in set(names) | ({"pov"} if partitions["pov"] else set())},
-                    "segments": deepcopy(blocks), "packet": None, "audit_due": 0,
+                    "card_hashes": {}, "packet": None, "audit_due": 0,
                     "requests": {}, "last_undo": None}
             atomic(tmp / "system/meta.json", dump(meta))
             os.rename(tmp, self.root / sid)
@@ -776,14 +733,10 @@ class Engine:
     def _with_new_cast(novel: str, proposals: dict[str, dict]) -> str:
         if not proposals:
             return novel
-        heading = "## Персонажи (постоянные имена файлов)\n"
-        pos = novel.find(heading)
-        need(pos >= 0, "CAST_HEADING", "Main novel must contain the cast list")
-        boundary = novel.find("\n## ", pos + len(heading))
-        insert_at = len(novel) if boundary < 0 else boundary
-        additions = "".join("- " + name + " — " + row["display"] + "\n"
+        additions = "".join("\n\n## Новый персонаж: " + row["display"] + "\n" +
+                            row["established_text"] + "\n"
                             for name, row in sorted(proposals.items()))
-        return novel[:insert_at].rstrip("\n") + "\n" + additions + novel[insert_at:]
+        return novel + additions
 
     def add_character(self, sid: str, expected_version: int, name: str,
                       display: str, established_text: str) -> dict:
@@ -813,7 +766,7 @@ class Engine:
 
     @staticmethod
     def _source_signature(path: Path, relevant: set[str], kind: str) -> list[list]:
-        names = ["novel.md", "state.md", "relationships.md", "timeline.md"]
+        names = ["novel.md", "state.md", "relationships.md", "timeline.md", "system/cast.json"]
         if (path / "system/memory_views.json").exists():
             names.append("system/memory_views.json")
         if (path / "open_threads.md").exists():
@@ -823,7 +776,7 @@ class Engine:
         if kind == "canon":
             names.append("original.txt")
         for name in sorted(relevant):
-            names.extend(("characters/" + name + ".md", "knowledge/" + name + ".md"))
+            names.append("knowledge/" + name + ".md")
         names.append("knowledge/pov.md")
         if (path / "characters/pov.md").exists():
             names.append("characters/pov.md")
@@ -1027,7 +980,7 @@ class Engine:
             if meta.get("last_undo"):
                 undo = deepcopy(meta["last_undo"])
                 prior_cast = self._cast(path) - {Path(n).stem for n in
-                    undo.get("created_files", []) if n.startswith("characters/")}
+                    undo.get("created_files", []) if n.startswith("knowledge/")}
                 prior = undo["before"].get("hooks.md", old)
                 undo["before"]["hooks.md"] = story_hooks.backfill(
                     prior, additions, original,
@@ -1230,24 +1183,10 @@ class Engine:
             if meta.get("novel_hash"):
                 need(digest(files["novel.md"]) == meta["novel_hash"],
                      "CANON_CHANGED", "Main questionnaire changed outside the engine")
-            for name in sorted(loaded):
-                card_path = "characters/" + name + ".md"
-                if name in proposals:
-                    files[card_path] = CHARACTER_RULE + proposals[name]["established_text"]
-                    files["knowledge/" + name + ".md"] = "# Новые знания: " + name + "\n"
-                    continue
-                files[card_path] = self._read(path, card_path)
-                files["knowledge/" + name + ".md"] = self._read(path, "knowledge/" + name + ".md")
-                if name in meta.get("card_hashes", {}):
-                    need(digest(files[card_path]) == meta["card_hashes"][name],
-                         "CANON_CHANGED", "A character card changed outside the engine")
-            files["characters/pov.md"] = self._read(path, "characters/pov.md") \
-                if (path / "characters/pov.md").exists() else ""
-            if files["characters/pov.md"] and "pov" in meta.get("card_hashes", {}):
-                need(digest(files["characters/pov.md"]) == meta["card_hashes"]["pov"],
-                     "CANON_CHANGED", "POV card changed outside the engine")
             if kind != "canon":
-                files["knowledge/pov.md"] = self._read(path, "knowledge/pov.md")
+                for name in sorted(loaded | {"pov"}):
+                    files["knowledge/" + name + ".md"] = self._read(path, "knowledge/" + name + ".md")
+            files["system/cast.json"] = self._read(path, "system/cast.json")
             recent = [] if kind == "canon" else _recent_turns(path, 15 if kind == "audit" else 3)
             hook_rows = story_hooks.parse(ledger, cast)
             arcs = open_threads.parse(files["open_threads.md"])
@@ -1707,7 +1646,7 @@ class Engine:
                     "knowledge", "events", "relations"}
         need(isinstance(data, dict) and required <= set(data) and
              set(data) <= required | {"chunk_hashes", "read_token", "scene_segments", "thread_updates", "hook_updates", "scene_access",
-                                       "new_character_evidence"},
+                                       "new_character_evidence", "canon_updates"},
              "TURN_FIELDS", "Turn payload has fixed storage fields")
         req = data["request_id"]
         need(isinstance(req, str) and 1 <= len(req) <= 100, "REQUEST_ID", "Invalid request id")
@@ -1738,8 +1677,7 @@ class Engine:
             need(not self.file_stream_enabled or packet.get("file_stream"), "FILE_STREAM_REQUIRED",
                  "Legacy prepared turns are disabled in file-stream mode")
             self._director_gate(path, packet)
-            need(packet.get("director_version") == meta["version"], "DIRECTOR_REQUIRED",
-                 "Prepare a new director-bound packet before saving")
+            # Current receipt and source signature replace the director gate.
             if packet.get("file_stream"):
                 from .file_stream import verify_snapshot
                 verify_snapshot(path, packet)
@@ -1895,19 +1833,37 @@ class Engine:
                       "open_threads.md": before_threads,
                       "hooks.md": before_hooks}
             created_files = []
-            if new_npcs:
+            canon_updates = data.get("canon_updates", [])
+            need(isinstance(canon_updates, list) and len(canon_updates) <= 64,
+                 "CANON_PATCH", "At most 64 targeted canon updates")
+            if new_npcs or canon_updates:
                 old_novel = self._read(path, "novel.md")
-                need(not meta.get("novel_hash") or digest(old_novel) == meta["novel_hash"],
+                need(digest(old_novel) == meta["novel_hash"],
                      "CANON_CHANGED", "Main questionnaire changed outside the engine")
                 before["novel.md"] = old_novel
-                files["novel.md"] = self._with_new_cast(old_novel, new_npcs)
-                for name, row in new_npcs.items():
-                    card, memory = "characters/" + name + ".md", "knowledge/" + name + ".md"
-                    need(not (path / card).exists() and not (path / memory).exists(),
-                         "CHARACTER_EXISTS", "New NPC files already exist")
-                    files[card] = CHARACTER_RULE + row["established_text"]
+                updated = old_novel
+                for patch in canon_updates:
+                    need(isinstance(patch, dict) and set(patch) == {"old", "new", "reason", "evidence"}
+                         and all(isinstance(v, str) for v in patch.values()),
+                         "CANON_PATCH", "Supply old/new/reason/evidence strings")
+                    old, replacement, reason, evidence = (patch[k] for k in ("old", "new", "reason", "evidence"))
+                    need(0 < len(old) <= 1000 and 0 < len(replacement) <= 1000
+                         and old != replacement and old.strip() and replacement.strip()
+                         and updated.count(old) == 1 and 8 <= len(reason.strip()) <= 500
+                         and 8 <= len(evidence) <= 400 and evidence in data["narration"],
+                         "CANON_PATCH", "Unique exact fragment and evidence from final scene required")
+                    updated = updated.replace(old, replacement, 1)
+                files["novel.md"] = self._with_new_cast(updated, new_npcs)
+                if new_npcs:
+                    before["system/cast.json"] = self._read(path, "system/cast.json")
+                    names = json.loads(before["system/cast.json"])
+                    names.update({name: row["display"] for name, row in new_npcs.items()})
+                    files["system/cast.json"] = dump(names)
+                for name in new_npcs:
+                    memory = "knowledge/" + name + ".md"
+                    need(not (path / memory).exists(), "CHARACTER_EXISTS", "New NPC knowledge already exists")
                     files[memory] = "# Новые знания: " + name + "\n"
-                    created_files.extend([card, memory])
+                    created_files.append(memory)
             need(isinstance(data["knowledge"], list), "KNOWLEDGE_TYPE",
                  "Knowledge entries must be a list")
             knowledge_rows: list[dict] = []
@@ -1938,37 +1894,46 @@ class Engine:
                                   "\n" + marker + "\n"
                 knowledge_rows.append(entry)
             need(isinstance(data["events"], list), "EVENTS_TYPE", "Events must be a list")
+            need(bool(data["events"]), "EVENT_REQUIRED", "Every turn needs a short factual scene summary")
             timeline = before_timeline
             for event in data["events"]:
                 fields = {"text", "participants", "source"} if segments else {"text", "participants"}
                 need(isinstance(event, dict) and set(event) == fields,
-                     "EVENT_FIELDS", "Timeline requires milestone, participants and literal source in file-stream mode")
+                     "EVENT_FIELDS", "Timeline requires short scene summary, witnesses and literal source")
                 text = event["text"]
                 names = event["participants"]
                 need(isinstance(text, str) and 0 < len(text.strip()) <= 350 and
                      "\n" not in text and "\r" not in text and
                      isinstance(names, list) and all(isinstance(n, str) for n in names)
                      and len(names) == len(set(names)) and set(names) <= set(used) | {"pov"},
-                     "EVENT_DATA", "Event must be a single-line milestone with known participants")
+                     "EVENT_DATA", "Event must be a single-line scene summary with known participants")
                 if segments:
                     source = event["source"]
                     need(isinstance(source, str) and 3 <= len(source) <= 400 and
                          any(source in data["narration"][row["start"]:row["end"]] and
                              set(names) <= (set(row["participants"]) | ({"pov"} if row["pov_access"] else set()))
                              for row in segments), "EVENT_SOURCE", "Timeline event must have a matching episode")
-                need("\n" + text.strip() + "\n" not in timeline,
-                     "EVENT_DUPLICATE", "Identical world milestone already recorded")
+                # Identical activities may occur on different turns.
                 timeline += ("\nХод " + str(meta["turn"] + 1) +
                              " · " + str(state["datetime"] or "дата не задана") + "\n" +
                              "Участники: " + ", ".join(names) + "\n" +
                              text.strip() + "\n")
+            for segment in segments:
+                need(any(event.get("source") and
+                         event["source"] in data["narration"][segment["start"]:segment["end"]]
+                         and set(event["participants"]) <= (set(segment["participants"]) |
+                             ({"pov"} if segment["pov_access"] else set()))
+                         for event in data["events"]),
+                     "EVENT_SEGMENT_MISSING", "Summarize every actual episode, including offscreen")
             if timeline != before_timeline:
                 files["timeline.md"] = timeline
             older_scenes = _recent_turns(path, 3)
             warnings = (["SCENE_NEAR_DUPLICATE"]
                         if _near_duplicate(data["narration"], older_scenes) else [])
             warnings.extend(_speech_knowledge_flags(
-                files.get("novel.md", self._read(path, "novel.md")), data["narration"],
+                "\n".join("- " + name + " — " + display for name, display in
+                           json.loads(files.get("system/cast.json", self._read(path, "system/cast.json"))).items()),
+                 data["narration"],
                 json.loads(after_rel)))
             record = {"kind": "turn", "turn": meta["turn"] + 1, "request_id": req,
                       "reader_text": data["reader_text"], "narration": data["narration"],
@@ -1979,7 +1944,7 @@ class Engine:
                       "thread_updates": thread_changes,
                       "hook_updates": hook_changes,
                       "new_characters": list(new_npcs.values()),
-                      "story_plan": packet.get("story_plan"),
+                      "canon_updates": canon_updates,
                       "warnings": warnings}
             due = 60 if (meta["turn"] + 1) % 60 == 0 else \
                   15 if (meta["turn"] + 1) % 15 == 0 else 0
@@ -1997,10 +1962,8 @@ class Engine:
                                   "created_files": created_files,
                                   "prior_turn": meta["turn"],
                                   "prior_audit_due": meta["audit_due"]})
-            if new_npcs:
+            if "novel.md" in files:
                 new["novel_hash"] = digest(files["novel.md"])
-                new["card_hashes"] = {**meta.get("card_hashes", {}), **{
-                    name: digest(files["characters/" + name + ".md"]) for name in new_npcs}}
             # Director receipt belongs to the previous version; avoid retaining
             # large unused planning indexes in session metadata.
             for key in tuple(new):
@@ -2045,11 +2008,8 @@ class Engine:
                                      if turn <= undo["prior_turn"]}
             else:
                 new.pop("first_seen", None)  # legacy undo; rebuild from active archive
-            if created_files:
+            if "novel.md" in files:
                 new["novel_hash"] = digest(files["novel.md"])
-                new["card_hashes"] = {name: checksum for name, checksum in
-                    meta.get("card_hashes", {}).items()
-                    if "characters/" + name + ".md" not in created_files}
             new["scene_review"] = None
             new["requests"][request_id]["reverted"] = True
             self._write(path, meta, files, new,
