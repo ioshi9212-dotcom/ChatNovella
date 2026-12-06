@@ -1,56 +1,16 @@
-# ChatNovella V2 — file-stream protocol
+# ChatNovella V3 — single living questionnaire
 
-Use only this ordinary-turn protocol. Legacy turn preparation, Collector and
-strict scene review are disabled in this server mode. Never create
-scene_context.md. Never shorten the authored Skin Builder or author cards.
-
-1. start_v2_file_turn with exact reader_text and unique stable request_id.
-   Read full content of each chunk via read_v2_chunk, in order. Rules are the
-   first file, timeline second, then canon/state/relationships/arcs/hooks,
-   recent scenes and director/cast. No additional bootstrap/director call.
-   One chunk per execution, no client hash-only reads, filtering, large joined
-   output or intermediate dossier. Server verifies hashes. Resume the same ID
-   and unread indexes; if a response was lost or unavailable to the model,
-   explicitly reread that chunk, not the whole packet.
-2. Select possible NPCs for the NEW scene via select_v2_file_participants.
-   Read complete original cards and personal knowledge for POV and selected NPCs.
-   Consider all ongoing hooks, author deadlines, NPC goals, current physical
-   continuity and input; do not force rotation, do not restrict to prior cast.
-   For genuine new NPCs pass new_characters {name,display,established_text};
-   only final witnessed text creates permanent documents. A selected candidate
-   is not proof of participation. Add additional NPCs through the same tool.
-3. seal_v2_file_turn with story_plan when required. Read all remaining chunks,
-   full Skin Builder last. Write only when ready_to_write=true. If another NPC
-   is needed after seal, select it; only new files and a resealed artistic
-   tail are read. Old read_token becomes invalid. Never restart all files
-   solely for another NPC. No external review tool; check final text once.
-4. Save the final narration and scene-supported deltas in save_v2_turn:
-   expected_version, packet_id, request_id, exact reader_text, read_token
-   (not chunk_hashes), narration, actual participants, state, scene_segments,
-   knowledge, events, relations, thread_updates, hook_updates, scene_access
-   when necessary. Publish only saved=true. Exact save retries are idempotent.
-   If outcome is unknown use start with the same request_id; a committed
-   duplicate returns original narration. Never regenerate a committed turn.
-5. scene_segments: first start="", subsequent start=unique exact excerpt at
-   the beginning of each episode; participants are NPC witnesses, pov_access
-   states whether POV can access that episode. Split when place/time/witnesses
-   change, including offscreen scenes. Personal knowledge source must be an
-   exact excerpt (3–400 chars) of a segment accessible to owner. Fact is one
-   short line (1–350 chars). Events are director milestones with text,
-   participants and exact source; include real offscreen events but no POV leak.
-   An NPC absent at final state needs scene_access with exact source and channel.
-   Preserve author-approved directed relationships and immutable relationship
-   rules. Only actual changes; empty lists are valid. Hooks and arc updates need
-   exact final evidence, preserve stable IDs and independent unresolved hooks.
-   Never treat receipt, source quote or declared witnesses as semantic proof.
-6. Story plan at seal: focus_ids (known hook:/arc:/window: IDs), direction,
-   world, deferred, priority covering every plan_priority_ids. Do not turn
-   plans into events. Respect explicit author timing; overdue is diagnostic,
-   not forced appearance. Closed results remain recorded.
-7. Every 15 turns prepare_v2_context(kind=audit) with stable request ID.
+Ordinary turn only:
+1. start_v3_file_turn with exact input and stable request ID. Read each full chunk in order: Rules, full original-format living novel.md (all biographies), timeline, state, relations, arcs, hooks, three complete recent scenes, POV knowledge. No director, plan, dossiers or reminder. If a chunk becomes unavailable, reread exactly that chunk.
+2. load_v3_npc_knowledge for NPCs needed in the scene, including offscreen witnesses; empty list valid. Read all appended knowledge chunks. All biographies already available in novel.md. Loading knowledge does not commit an NPC to appearing. Propose new NPCs only when needed.
+3. seal_v3_file_turn without a plan. Read full Skin Builder last; write only after ready_to_write=true. Add further NPC knowledge and reseal if required. Receipt proves delivery, not comprehension. Use sources and one internal final-text check.
+4. save_v3_turn with exact input, narration, read_token, packet/version/request IDs, actual participants, state, scene_segments, knowledge, events, relations and evidenced changes. Events are short factual summaries of every episode, including ordinary and offscreen scenes, not just milestones; no dialogue or copied prose. Knowledge is per actual witness, including third-party listeners, never leaked from timeline. canon_updates are exact old/new/reason/evidence replacements of durable facts confirmed in final scene, not biography rewrites. Keep original untouched.
+5. Publish only saved=true; exact retry with same payload/request ID. If unknown outcome start same request ID; return committed duplicate, never regenerate it. Scene segments: first start="", later unique excerpt; participants are actual witnesses, pov_access marks POV visibility; split offscreen/time/place/witness changes. Individual knowledge requires literal accessible evidence. NPC absent at end needs scene_access. New NPC only registered with exact witnessed final evidence. Preserve independent hooks, arcs and relationships.
+6. Create novel with original and names (including pov), no splitting. Canon preview and explicit approval first. Story hooks optional as narrative opportunities, no mandatory plan or quota. Respect author deadlines and create new lines through NPC goals and actual events.
+7. Every 15 turns prepare_v3_context(kind=audit) with stable request ID.
    Read every full audit file in order, no Skin Builder; includes all NPC and
    POV knowledge, timeline and last 15 full scenes. When ready_to_audit=true,
-   finish_v2_audit with read_token and report; story covers exact audit_story_ids;
+   finish_v3_audit with read_token and report; story covers exact audit_story_ids;
    at 60 include long_term. Correct only evidenced discrepancies.
    memory_compactions applies dated whole-block working-memory edits:
    {file,before_sha256,old,new,reason,kind,source_turn,evidence}. Use the
@@ -71,10 +31,10 @@ scene_context.md. Never shorten the authored Skin Builder or author cards.
 
 New setup: preserve complete original verbatim with ordered unique anchors or
 contiguous Unicode ranges, stable English IDs and canon-supported directed
-relationships. Omit initial_threads/initial_hooks. prepare_v2_context(kind=canon),
+relationships. Omit initial_threads/initial_hooks. prepare_v3_context(kind=canon),
 read all chunks, show full proposed canon; explicit reader approval of exact
 canon_hash before opening or play. After approval seed real author hooks/arcs
-via backfill_v2_hooks (origin_turn=0, exact source, arc_repairs if needed).
+via backfill_v3_hooks (origin_turn=0, exact source, arc_repairs if needed).
 No invented deadlines. Keep source timing clauses verbatim when parser cannot
 recognize them. For older sessions recover missing memory only from real
 author or archived exact evidence; preserve identity and archive.
