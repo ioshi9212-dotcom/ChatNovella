@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-SessionId = Annotated[str, Field(pattern=r"^NV2_[0-9a-f]{24}$")]
+SessionId = Annotated[str, Field(pattern=r"^NV3_[0-9a-f]{24}$")]
 Checksum = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 RequestId = Annotated[str, Field(min_length=1, max_length=100)]
 Version = Annotated[int, Field(ge=1)]
@@ -164,6 +164,13 @@ class NewCharacterProposal(Model):
     established_text: Annotated[str, Field(min_length=8, max_length=4000)]
 
 
+class CanonUpdate(Model):
+    old: Annotated[str, Field(min_length=1, max_length=1000)]
+    new: Annotated[str, Field(min_length=1, max_length=1000)]
+    reason: Annotated[str, Field(min_length=8, max_length=500)]
+    evidence: Annotated[str, Field(min_length=8, max_length=400)]
+
+
 class Turn(Model):
     request_id: RequestId
     expected_version: Version
@@ -175,7 +182,8 @@ class Turn(Model):
     participants: list[str]
     state: State
     knowledge: list[Knowledge]
-    events: list[Event]
+    events: Annotated[list[Event], Field(min_length=1)]
+    canon_updates: list[CanonUpdate] = Field(default_factory=list)
     relations: list[FamiliarityChange | FeelingChange]
     thread_updates: list[ThreadUpdate] = Field(default_factory=list)
     hook_updates: list[HookUpdate] = Field(default_factory=list)
