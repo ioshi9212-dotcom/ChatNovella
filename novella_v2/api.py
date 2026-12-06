@@ -1,4 +1,4 @@
-"""Isolated API for ChatNovella V2. Does not import or expose Lite sessions."""
+"""Isolated API for ChatNovella V3. Does not import or expose Lite sessions."""
 from __future__ import annotations
 
 import os
@@ -12,13 +12,13 @@ from . import file_stream
 from .mcp_adapter import build_mcp
 
 # File stream is the default in this branch; explicit legacy/collector modes remain for rollback.
-context_mode = os.getenv("CHATNOVELLA_V2_SCENE_CONTEXT", "0").strip().lower()
+context_mode = os.getenv("CHATNOVELLA_V3_SCENE_CONTEXT", "0").strip().lower()
 if context_mode not in {"0", "1", "false", "true", "off", "on"}:
-    raise ValueError("CHATNOVELLA_V2_SCENE_CONTEXT must be 0 or 1")
-stream_mode = os.getenv("CHATNOVELLA_V2_FILE_STREAM", "0" if context_mode in {"1", "true", "on"} else "1").strip().lower()
+    raise ValueError("CHATNOVELLA_V3_SCENE_CONTEXT must be 0 or 1")
+stream_mode = os.getenv("CHATNOVELLA_V3_FILE_STREAM", "0" if context_mode in {"1", "true", "on"} else "1").strip().lower()
 if stream_mode not in {"0", "1", "false", "true", "off", "on"}:
-    raise ValueError("CHATNOVELLA_V2_FILE_STREAM must be 0 or 1")
-store = Engine(os.getenv("CHATNOVELLA_V2_DATA_DIR", "./.novella_v2_data"),
+    raise ValueError("CHATNOVELLA_V3_FILE_STREAM must be 0 or 1")
+store = Engine(os.getenv("CHATNOVELLA_V3_DATA_DIR", "./.novella_v3_data"),
                scene_context_enabled=context_mode in {"1", "true", "on"},
                file_stream_enabled=stream_mode in {"1", "true", "on"})
 mcp = build_mcp(lambda: store)
@@ -31,7 +31,7 @@ async def lifespan(_app):
         yield
 
 
-app = FastAPI(title="ChatNovella V2", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="ChatNovella V3", version="0.1.0", lifespan=lifespan)
 
 
 @app.exception_handler(EngineError)
@@ -56,83 +56,83 @@ async def missing_key(_request: Request, _exc: KeyError):
 
 @app.get("/healthz")
 def healthz():
-    return {"status": "ok", "engine": "chatnovella-v2"}
+    return {"status": "ok", "engine": "chatnovella-v3"}
 
 
-@app.get("/v2/instructions")
+@app.get("/v3/instructions")
 def load_instructions(rules_only: bool = False):
     """Full Rules + Skin Builder, explicitly once per chat or when asked."""
     return store.load_instructions(rules_only)
 
 
-@app.get("/v2/instructions/versions")
+@app.get("/v3/instructions/versions")
 def instruction_versions():
     """Small optional version check, without returning instruction texts."""
     return store.instruction_versions()
 
 
-@app.post("/v2/novels")
+@app.post("/v3/novels")
 def create(body: dict):
     return store.create(
-        original=body["original"], blocks=body["blocks"],
-        names=body["names"], genre_answers=body.get("genre_answers"),
+        original=body["original"], blocks=[],
+        names=body["names"], genre_answers=None,
         relationships=body.get("relationships"),
         initial_threads=body.get("initial_threads"),
         initial_hooks=body.get("initial_hooks"))
 
 
-@app.get("/v2/novels/{sid}")
+@app.get("/v3/novels/{sid}")
 def status(sid: str):
     return store.status(sid)
 
 
-@app.post("/v2/novels/{sid}/approve")
+@app.post("/v3/novels/{sid}/approve")
 def approve(sid: str, body: dict):
     return store.approve(sid, body["expected_version"], body["canon_hash"],
                          body["confirmation"])
 
 
-@app.post("/v2/novels/{sid}/opening")
+@app.post("/v3/novels/{sid}/opening")
 def opening(sid: str, body: dict):
     return store.set_opening(sid, body["expected_version"], body["state"],
                              body.get("relationships"))
 
 
-@app.post("/v2/novels/{sid}/characters")
+@app.post("/v3/novels/{sid}/characters")
 def add_character(sid: str, body: dict):
     return store.add_character(sid, body["expected_version"], body["name"],
                                body["display"], body["established_text"])
 
 
-@app.get("/v2/novels/{sid}/director")
+@app.get("/v3/novels/{sid}/director")
 def director(sid: str):
     """Read director-only open obligations BEFORE choosing participants."""
     return store.director_brief(sid)
 
 
-@app.post("/v2/novels/{sid}/hooks/backfill")
+@app.post("/v3/novels/{sid}/hooks/backfill")
 def hooks_backfill(sid: str, body: dict):
     return store.backfill_hooks(
         sid, body["expected_version"], body["additions"], body.get("arc_repairs"))
 
 
-@app.post("/v2/novels/{sid}/file-turn/start")
+@app.post("/v3/novels/{sid}/file-turn/start")
 def start_file_turn(sid: str, body: dict):
     return file_stream.start(store, sid, body["reader_text"], body["request_id"])
 
 
-@app.post("/v2/novels/{sid}/file-turn/participants")
+@app.post("/v3/novels/{sid}/file-turn/participants")
 def select_file_participants(sid: str, body: dict):
     return file_stream.participants(store, sid, body["packet_id"], body["request_id"],
                                     body["participants"], body.get("new_characters"))
 
 
-@app.post("/v2/novels/{sid}/file-turn/seal")
+@app.post("/v3/novels/{sid}/file-turn/seal")
 def seal_file_turn(sid: str, body: dict):
-    return file_stream.seal(store, sid, body["packet_id"], body["request_id"], body.get("story_plan"))
+    return file_stream.seal(store, sid, body["packet_id"], body["request_id"])
 
 
-@app.post("/v2/novels/{sid}/prepare")
+@app.post("/v3/novels/{sid}/prepare")
 def prepare(sid: str, body: dict):
     return store.prepare(sid, reader_text=body.get("reader_text", ""),
                          participants=body.get("participants", []),
@@ -141,12 +141,12 @@ def prepare(sid: str, body: dict):
                          new_characters=body.get("new_characters"))
 
 
-@app.get("/v2/novels/{sid}/chunks/{packet_id}/{index}")
+@app.get("/v3/novels/{sid}/chunks/{packet_id}/{index}")
 def read_chunk(sid: str, packet_id: str, index: int):
     return store.read_chunk(sid, packet_id, index)
 
 
-@app.post("/v2/novels/{sid}/scene-context")
+@app.post("/v3/novels/{sid}/scene-context")
 def submit_scene_context(sid: str, body: dict):
     return store.submit_scene_context(
         sid, body["expected_version"], body["packet_id"], body["request_id"],
@@ -154,12 +154,12 @@ def submit_scene_context(sid: str, body: dict):
         body.get("story_plan"), body.get("new_characters"))
 
 
-@app.get("/v2/scene-review-manifest")
+@app.get("/v3/scene-review-manifest")
 def review_manifest():
     return store.scene_review_manifest()
 
 
-@app.post("/v2/novels/{sid}/review")
+@app.post("/v3/novels/{sid}/review")
 def review(sid: str, body: dict):
     return store.review_scene(
         sid, body["expected_version"], body["packet_id"], body["request_id"],
@@ -167,25 +167,25 @@ def review(sid: str, body: dict):
         body.get("rule_checks"))
 
 
-@app.post("/v2/novels/{sid}/turns")
+@app.post("/v3/novels/{sid}/turns")
 def commit(sid: str, body: dict):
     return store.commit(sid, body)
 
 
-@app.post("/v2/novels/{sid}/rollback")
+@app.post("/v3/novels/{sid}/rollback")
 def rollback(sid: str, body: dict):
     return store.rollback(sid, body["expected_version"], body["request_id"],
                           body["reason"])
 
 
-@app.post("/v2/novels/{sid}/audit")
+@app.post("/v3/novels/{sid}/audit")
 def audit(sid: str, body: dict):
     return store.audit(sid, body["expected_version"], body["packet_id"],
                        body.get("chunk_hashes"), body["report"],
                        body.get("corrections"), body.get("read_token"), body.get("memory_compactions"))
 
 
-@app.get("/v2/novels/{sid}/history")
+@app.get("/v3/novels/{sid}/history")
 def history(sid: str, start: int = 1, end: int | None = None, query: str = "",
             limit: int = 30, mode: str = "index", offset: int = 0):
     if store.file_stream_enabled:
