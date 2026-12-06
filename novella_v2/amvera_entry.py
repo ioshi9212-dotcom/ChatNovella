@@ -1,4 +1,4 @@
-"""Entrypoint for ChatNovella V3 on the existing Amvera project.
+"""Entrypoint for ChatNovella V3 on a separate test Amvera project.
 
 It safeguards the persistent V3 storage directory and never uses Lite
 session data. No API token is required.
