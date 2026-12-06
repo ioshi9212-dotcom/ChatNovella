@@ -1,4 +1,4 @@
-# Main ChatNovella Amvera service now runs V2 only.
+# Main ChatNovella Amvera service now runs V3 only.
 # Older Lite code and its /data/chatnovella-lite storage are left untouched.
 meta:
   environment: python
