@@ -1,6 +1,6 @@
-"""Streamable HTTP MCP adapter for V2, using the same isolated REST engine.
+"""Streamable HTTP MCP adapter for V3, using the same isolated REST engine.
 
-The V2 server exposes /mcp without an API token. Keep the service private
+The V3 server exposes /mcp without an API token. Keep the service private
 at the hosting/network level if novels must not be public. Blocking store I/O stays in
 Starlette's thread pool so a session lock cannot block the async server.
 """
@@ -34,14 +34,14 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
     # main-branch V2 switchover; allow that host without a new secret.
     # Override only if the project uses a different actual hostname.
     host = os.getenv(
-        "CHATNOVELLA_V2_PUBLIC_HOST",
-        "chatnovella-yumikofv.waw0.amvera.tech",
+        "CHATNOVELLA_V3_PUBLIC_HOST",
+        "",
     ).strip().lower()
     hosts = ["localhost", "localhost:*", "127.0.0.1", "127.0.0.1:*", "testserver"]
     origins = ["https://chatgpt.com", "http://localhost:*", "http://127.0.0.1:*"]
     if host:
         if any(c in host for c in "/:@?# "):
-            raise RuntimeError("CHATNOVELLA_V2_PUBLIC_HOST must contain only the actual public hostname")
+            raise RuntimeError("CHATNOVELLA_V3_PUBLIC_HOST must contain only the actual public hostname")
         hosts += [host, host + ":*"]
         origins += ["https://" + host]
     server = FastMCP(
@@ -67,7 +67,7 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
         except ThreadProblem as exc:
             raise ToolError(f"INVALID_THREAD: {exc}") from None
         except (ValueError, TypeError, KeyError):
-            raise ToolError("INVALID_VALUE: Invalid V2 field value or type") from None
+            raise ToolError("INVALID_VALUE: Invalid V3 field value or type") from None
 
     @server.tool(annotations=read)
     async def load_v3_instructions(rules_only: bool = False) -> dict[str, Any]:
@@ -98,7 +98,7 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
 
     @server.tool(annotations=read)
     async def get_v3_status(session_id: SessionId) -> dict[str, Any]:
-        """Read current V2 version, canon hash, approval, turn and required audit."""
+        """Read current V3 version, canon hash, approval, turn and required audit."""
         return await call("status", session_id)
 
     @server.tool(annotations=write)
@@ -126,14 +126,6 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
         """Validate a temporary NPC proposal only. Pass returned proposal in submit_v3_scene_context.new_characters (or prepare_v3_context.new_characters in legacy mode); final successful scene save creates permanent files."""
         return await call("add_character", session_id, expected_version, name, display, established_text)
 
-    async def get_v3_director_brief(session_id: SessionId) -> dict[str, Any]:
-        """MANDATORY BEFORE selecting participants for a new scene: read ALL
-        open arcs, independent unsolved hooks, explicit author appearance windows,
-        NPC goals and full cast IDs. This is director-only, not NPC knowledge.
-        Do not automatically force encounters, reveal hidden lore or invent events.
-        """
-        return await call("director_brief", session_id)
-
     @server.tool(annotations=write)
     async def backfill_v3_hooks(
         session_id: SessionId, expected_version: Version,
@@ -156,7 +148,7 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
     async def start_v3_file_turn(session_id: SessionId, reader_text: str,
                                  request_id: RequestId) -> dict[str, Any]:
         """Start full Rules, live questionnaire, timeline, state, relations, arcs, hooks, recent scenes and POV knowledge.
-        Read one or two complete chunk contents per execution. Never use hash-only.
+        Read one complete chunk per execution. Never use hash-only.
         Reuse the request ID to resume or recover an already committed turn."""
         try:
             return await run_in_threadpool(file_stream.start, engine(), session_id, reader_text, request_id)
@@ -199,67 +191,15 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
     @server.tool(annotations=repeat)
     async def prepare_v3_context(
         session_id: SessionId, reader_text: str, participants: list[str],
-        kind: Literal["turn", "audit", "canon"], request_id: RequestId,
-        story_plan: StoryPlan | None = None,
-        new_characters: list[NewCharacterProposal] | None = None,
+        kind: Literal["audit", "canon"], request_id: RequestId,
     ) -> dict[str, Any]:
-        """Legacy/canon/audit only in the experimental file-stream workflow. Normal turns use start_v3_file_turn. With scene_context_enabled=true, use participants=[]
-        and defer story_plan and new_characters until collection is complete. Read all
-        collector chunks, then submit_v3_scene_context; no prose yet. On retries keep
-        exact request_id/input. A reused director packet already contains the completed
-        collection: read only its remaining chunks. Legacy mode keeps its original plan
-        and participant selection. No proposals or plan for canon/audit."""
-        return await call("prepare", session_id, reader_text, participants, kind, request_id,
-                          story_plan.model_dump() if story_plan is not None else None,
-                          [row.model_dump() for row in new_characters] if new_characters is not None else None)
+        """Read full canon preview or mandatory audit. Ordinary turns use start_v3_file_turn."""
+        return await call("prepare", session_id, reader_text, participants, kind, request_id)
 
     @server.tool(annotations=repeat)
     async def read_v3_chunk(session_id: SessionId, packet_id: str, index: int) -> dict[str, Any]:
-        """Read next unread chunk in order. In file-stream mode expose FULL content to the model, never hash-only; ready_to_write is the final gate. Collector phase contains raw
-        facts and scene_builder only: after all_chunks_read submit the compiled context.
-        Director phase returns the compilation and full Skin Builder; write only after
-        all director chunks have been read. Audit/canon are unchanged."""
+        """Read one full chunk in order; reread a missing specific chunk as needed. ready_to_write confirms delivery only."""
         return await call("read_chunk", session_id, packet_id, index)
-
-    async def submit_v3_scene_context(
-        session_id: SessionId, expected_version: Version, packet_id: str,
-        request_id: RequestId, chunk_hashes: list[Checksum],
-        scene_context: Annotated[str, Field(min_length=1, max_length=36000)],
-        participants: list[str], story_plan: StoryPlan | None = None,
-        new_characters: list[NewCharacterProposal] | None = None,
-    ) -> dict[str, Any]:
-        """MANDATORY in collector mode after all raw chunks. Send the actual compiled
-        scene_context.md (not narration), dossiers for POV and every selected NPC,
-        plot plan and tentative new characters. Selected NPCs are possible participants,
-        not proof of appearance. Returns NEW director packet ID and hashes. Read all
-        new chunks; only then write prose. Exact retries reuse the director packet."""
-        return await call("submit_scene_context", session_id, expected_version,
-                          packet_id, request_id, chunk_hashes, scene_context, participants,
-                          story_plan.model_dump() if story_plan is not None else None,
-                          [row.model_dump() for row in new_characters] if new_characters is not None else None)
-
-    @server.tool(annotations=read)
-    async def get_v3_review_manifest() -> dict[str, Any]:
-        """Inspect retained strict reviewer only. Do not call for normal turns, especially when scene_review_enabled=false."""
-        return await call("scene_review_manifest")
-
-    async def review_v3_scene(
-        session_id: SessionId, expected_version: Version,
-        packet_id: str, request_id: RequestId, skin_sha256: Checksum,
-        narration: str, checks: list[ReviewCheck],
-        rule_checks: list[RuleCheck] | None = None,
-    ) -> dict[str, Any]:
-        """Only when prepare.scene_review_enabled=true. Disabled by default: skip this tool.
-        In strict mode, audit EVERY section
-        of the current full Skin Builder, including all individual rules.
-        Fix any failed sections and rerun review on the exact final narration.
-        Server checks mandatory formatting and binds approval to the final text.
-        Never show an unapproved draft to the reader.
-        """
-        return await call("review_scene", session_id, expected_version,
-                          packet_id, request_id, skin_sha256, narration,
-                          [item.model_dump() for item in checks],
-                          [item.model_dump() for item in (rule_checks or [])])
 
     @server.tool(annotations=repeat)
     async def save_v3_turn(session_id: SessionId, turn: Turn) -> dict[str, Any]:
