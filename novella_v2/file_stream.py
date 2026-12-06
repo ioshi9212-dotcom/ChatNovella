@@ -43,11 +43,7 @@ def _append(engine, path, packet, documents, reset=False):
 
 
 def check_reminder(engine, meta, packet):
-    target = engine.instructions / "author_reminder.md"
-    actual = (sha256(target.read_bytes()).hexdigest()
-              if (meta["turn"] + 1) % 3 == 0 and target.is_file() else None)
-    need(actual == packet.get("author_reminder_sha256"), "RULES_VERSION_CHANGED",
-         "Author reminder changed; resume with same request ID")
+    return None
 
 
 def _manifest(engine, packet, meta, reused=False):
@@ -56,6 +52,8 @@ def _manifest(engine, packet, meta, reused=False):
     result.pop("chunk_hashes", None)
     result.pop("sha256", None)
     result["documents"] = packet["documents"]
+    if "cast" in packet:
+        result["cast"] = packet["cast"]
     result["ready_to_write"] = packet["phase"] == "stream_skin" and result["all_chunks_read"]
     result["ready_to_audit"] = packet["phase"] == "stream_audit" and result["all_chunks_read"]
     if result["ready_to_write"] or result["ready_to_audit"]:
@@ -115,9 +113,8 @@ def start(engine, sid, reader_text, request_id):
                     raise
                 # Rebuild only when the original snapshot truly expired.
                 # Keep the same logical request ID and reader input.
-    brief = engine.director_brief(sid)
     with engine._locked(sid) as (path, meta):
-        need(brief["version"] == meta["version"] and meta["approved"] and not meta["audit_due"],
+        need(meta["approved"] and not meta["audit_due"],
              "STALE_VERSION", "Session changed during preparation")
         cast = engine._cast(path)
         state = json.loads(engine._read(path, "state.md"))
@@ -140,14 +137,14 @@ def start(engine, sid, reader_text, request_id):
         story_hooks.validate_links(story_hooks.parse(ledger, cast), open_threads.parse(arcs))
         recent = _recent_turns(path, 3)
         views = memory_views.load(engine, path)
-        docs = [("rules.md", rules), ("timeline.md", memory_views.read(engine, path, "timeline.md", views)),
-                ("novel.md", novel), ("state.md", engine._read(path, "state.md")),
+        docs = [("rules.md", rules), ("novel.md", novel),
+                ("timeline.md", memory_views.read(engine, path, "timeline.md", views)), ("state.md", engine._read(path, "state.md")),
                 ("relationships.md", relations), ("open_threads.md", arcs), ("hooks.md", ledger)]
         docs += [(f"history/{row['turn']}.json", dump(row)) for row in recent]
-        docs += [("director.json", dump(brief))]
+        docs += [("knowledge/pov.md", memory_views.read(engine, path, "knowledge/pov.md", views))]
         p = {"id": secrets.token_hex(16), "kind": "turn", "version": meta["version"],
              "reader_text": reader_text, "request_id": request_id, "participants": [],
-             "new_characters": {}, "story_plan": None, "director_version": meta["version"],
+             "new_characters": {}, "cast": json.loads(engine._read(path, "system/cast.json")),
              "source_signature": engine._source_signature(path, set(), "turn"),
              "instructions_mode": LEGACY_MODE, "file_stream": True, "phase": "stream_world",
              "rules_sha256": digest(rules), "skin_sha256": digest(skin),
@@ -190,23 +187,12 @@ def participants(engine, sid, packet_id, request_id, ids, proposals=None):
         p["new_characters"].update(proposed)
         docs = []
         views = memory_views.load(engine, path)
-        if first:
-            for name in ("characters/pov.md", "knowledge/pov.md"):
-                text = (memory_views.read(engine, path, name, views) if name.startswith("knowledge/") else
-                        engine._read(path, name) if (path / name).exists() else "")
-                if name == "characters/pov.md" and "pov" in meta.get("card_hashes", {}):
-                    need(digest(text) == meta["card_hashes"]["pov"], "CANON_CHANGED", "POV card changed")
-                docs.append((name, text))
         for name in sorted(new):
-            card, knowledge = f"characters/{name}.md", f"knowledge/{name}.md"
+            knowledge = f"knowledge/{name}.md"
             if name in p["new_characters"]:
-                docs += [(card, CHARACTER_RULE + p["new_characters"][name]["established_text"]),
-                         (knowledge, "# Новые знания: " + name + "\n")]
+                docs.append((knowledge, "# Новые знания: " + name + "\n"))
             else:
-                text = engine._read(path, card)
-                need(name not in meta.get("card_hashes", {}) or
-                     digest(text) == meta["card_hashes"][name], "CANON_CHANGED", "NPC card changed")
-                docs += [(card, text), (knowledge, memory_views.read(engine, path, knowledge, views))]
+                docs.append((knowledge, memory_views.read(engine, path, knowledge, views)))
         p["participants"] = sorted(set(p["participants"]) | set(ids))
         p["source_signature"] = engine._source_signature(
             path, set(p["participants"]) - set(p["new_characters"]), "turn")
@@ -219,21 +205,13 @@ def participants(engine, sid, packet_id, request_id, ids, proposals=None):
 def seal(engine, sid, packet_id, request_id, story_plan=None):
     with engine._locked(sid) as (path, meta):
         p = _check(engine, path, meta, packet_id, request_id)
-        plan = story_hooks.validate_plan(story_plan, set(meta.get("director_valid_ids", [])),
-                                         set(meta.get("director_priority_ids", [])))
+        need(story_plan is None, "STORY_PLAN_DISABLED", "V3 has no mandatory story plan")
         if p["phase"] == "stream_skin":
-            need(p["story_plan"] == plan, "REQUEST_REUSED", "Plan changed after sealing")
             return _manifest(engine, p, meta, True)
         need(p["phase"] == "stream_characters" and len(p["received"]) == len(p["hashes"]),
-             "PACKET_INCOMPLETE", "Read POV and all selected cards and knowledge first")
-        p["story_plan"] = plan
+             "PACKET_INCOMPLETE", "Read the full world and selected personal knowledge first")
         p["artistic_start"] = len(p["hashes"])
         p["author_reminder_sha256"] = None
-        reminder_path = engine.instructions / "author_reminder.md"
-        if (meta["turn"] + 1) % 3 == 0 and reminder_path.is_file():
-            reminder = engine._read(engine.instructions, "author_reminder.md")
-            p["author_reminder_sha256"] = digest(reminder)
-            _append(engine, path, p, [("author_reminder.md", reminder)])
         p["skin_chunk_start"] = len(p["hashes"])
         p["phase"] = "stream_skin"
         p["read_token"] = secrets.token_hex(24)
@@ -246,7 +224,7 @@ def audit_packet(engine, path, meta, context, signature, request_id, rules_sha, 
     views = memory_views.load(engine, path)
     files = context["files"]
     docs = [("rules.md", context["rules"]["content"])]
-    for name in ("timeline.md", "novel.md", "state.md", "relationships.md", "open_threads.md", "hooks.md"):
+    for name in ("novel.md", "timeline.md", "state.md", "relationships.md", "open_threads.md", "hooks.md"):
         text = files[name]
         docs.append((name, memory_views.project(text, views.get(name)) if name == "timeline.md" else text))
     for name, text in files.items():
