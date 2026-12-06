@@ -1,0 +1,19 @@
+name: Check ChatNovella V3
+on:
+  push:
+    branches: [feature/chatnovella-v3-live-canon]
+jobs:
+  v3:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r novella_v2/requirements.txt
+      - run: python -m compileall -q novella_v2
+      - run: python -m unittest novella_v2.tests.test_v3_live_canon -v
+      - name: Import V3 service
+        env:
+          CHATNOVELLA_V3_DATA_DIR: ./ci_v3_data
+        run: python -c "from novella_v2.api import app; assert app.openapi()['info']['title'] == 'ChatNovella V3'"
