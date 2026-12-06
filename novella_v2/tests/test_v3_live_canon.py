@@ -132,6 +132,64 @@ class V3Test(unittest.TestCase):
             self.engine.commit(self.sid, data)
         self.assertEqual(err.exception.code, "EVENT_REQUIRED")
 
+    def test_sixty_turns_with_four_audits(self):
+        for n in range(1, 61):
+            req = "long-" + str(n)
+            p, token, world, *_ = self.packet(request=req)
+            scene = "Дантэ и Эдвин услышали, что найден предмет номер " + str(n) + "."
+            data = self.turn(p, token, request=req, number=n)
+            data["narration"] = scene
+            data["canon_updates"] = []
+            data["knowledge"] = [
+                {"owner": owner, "fact": "Найден предмет номер " + str(n), "source": scene}
+                for owner in ("dante", "edwin")]
+            data["events"] = [{"text": "Стало известно о находке " + str(n) + ".",
+                               "participants": ["pov", "dante", "edwin"], "source": scene}]
+            saved = self.engine.commit(self.sid, data)
+            self.assertEqual(saved["turn"], n)
+            self.assertEqual(len([r for r in world if r["file"].startswith("history/")]), min(n-1, 3))
+            if n % 15 == 0:
+                audit = self.engine.prepare(self.sid, "", [], "audit", "audit-" + str(n))
+                self.assertIn("knowledge/hana.md", [d["file"] for d in audit["documents"]])
+                self.assertFalse(any(d["file"].startswith("characters/") for d in audit["documents"]))
+                last = self.read(audit)[-1]
+                domains = ["continuity", "state", "knowledge", "timeline", "relationships"]
+                if n == 60:
+                    domains.append("long_term")
+                self.assertTrue(self.engine.audit(self.sid, audit["version"], audit["packet_id"], None,
+                    {key: "Проверено" for key in domains}, read_token=last["read_token"])["audited"])
+        self.assertEqual(self.engine.status(self.sid)["turn"], 60)
+        timeline = (self.path / "timeline.md").read_text()
+        self.assertEqual(timeline.count("Участники:"), 60)
+        self.assertEqual((self.path / "novel.md").read_bytes(), self.original.encode())
+
+    def test_new_character_is_registered_only_on_commit_and_rollback(self):
+        req = "new-npc"
+        intro = "В комнату вошла новая знакомая по имени Лекси."
+        p = file_stream.start(self.engine, self.sid, "Разговор", req)
+        self.read(p)
+        p = file_stream.participants(self.engine, self.sid, p["packet_id"], req,
+            ["dante", "edwin", "lexi"],
+            [{"name": "lexi", "display": "Лекси", "established_text": intro}])
+        self.assertFalse((self.path / "knowledge/lexi.md").exists())
+        self.read(p)
+        p = file_stream.seal(self.engine, self.sid, p["packet_id"], req)
+        token = self.read(p)[-1]["read_token"]
+        data = self.turn(p, token, request=req)
+        data["narration"] = intro
+        data["participants"].append("lexi")
+        data["state"]["present"]["lexi"] = empty_actor()
+        data["scene_segments"][0]["participants"].append("lexi")
+        data["events"] = [{"text": "Появилась Лекси.", "participants": ["pov", "dante", "edwin", "lexi"], "source": intro}]
+        data["knowledge"] = []
+        data["canon_updates"] = []
+        saved = self.engine.commit(self.sid, data)
+        self.assertIn("Лекси", (self.path / "novel.md").read_text())
+        self.assertTrue((self.path / "knowledge/lexi.md").exists())
+        self.assertFalse((self.path / "characters").exists())
+        self.engine.rollback(self.sid, saved["version"], req, "Проверка отката")
+        self.assertFalse((self.path / "knowledge/lexi.md").exists())
+        self.assertEqual((self.path / "novel.md").read_bytes(), self.original.encode())
 
 if __name__ == "__main__":
     unittest.main()
