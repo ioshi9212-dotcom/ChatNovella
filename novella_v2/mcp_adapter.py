@@ -19,7 +19,7 @@ from mcp.types import ToolAnnotations
 from starlette.concurrency import run_in_threadpool
 
 from .engine import Engine, EngineError
-from . import file_stream
+from . import file_stream, dynamic_context
 from .hooks import HookProblem
 from .threads import ThreadProblem
 from .mcp_models import (
@@ -173,6 +173,38 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
             raise ToolError(f"{exc.code}: {exc}") from None
         except (HookProblem, ThreadProblem, ValueError, TypeError, KeyError) as exc:
             raise ToolError(f"INVALID_VALUE: {exc}") from None
+
+    @server.tool(annotations=repeat)
+    async def submit_v3_scene_context(
+        session_id: SessionId, packet_id: str, request_id: RequestId,
+        scene_context: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Submit or replace a structured, source-based scene context (up to 36000 characters).
+        Include POV and every loaded NPC. No future script. Then seal and read the final context and Skin Builder.
+        Required keys: continuity, characters, relationships, history, world_activity, arcs_hooks, hidden_lore, source_index.
+        Each character: appearance and character literal excerpts (arrays), profile_note, knows, does_not_know, beliefs, sources."""
+        try:
+            return await run_in_threadpool(dynamic_context.submit, engine(), session_id,
+                                           packet_id, request_id, scene_context)
+        except EngineError as exc:
+            raise ToolError(f"{exc.code}: {exc}") from None
+
+    @server.tool(annotations=read)
+    async def load_v3_source(
+        session_id: SessionId, packet_id: str, request_id: RequestId,
+        source: Literal["novel", "state", "timeline", "relationships", "arcs", "hooks",
+                        "knowledge", "original", "rules", "skin_builder", "scene_context"],
+        character_id: str | None = None, chunk_index: int = 0, raw: bool = False,
+    ) -> dict[str, Any]:
+        """Read a specific source page at any active phase, including after seal.
+        Knowledge requires the stable character ID; raw=true bypasses audited memory projection.
+        Other sources use no character ID. History remains search_v3_history.
+        Read-only retrieval does not load an NPC for actual participation."""
+        try:
+            return await run_in_threadpool(dynamic_context.source, engine(), session_id,
+                                           packet_id, request_id, source, character_id, chunk_index, raw)
+        except EngineError as exc:
+            raise ToolError(f"{exc.code}: {exc}") from None
 
     @server.tool(annotations=repeat)
     async def seal_v3_file_turn(

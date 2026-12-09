@@ -8,13 +8,14 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .engine import Engine, EngineError
-from . import file_stream
+from . import file_stream, dynamic_context
 from .mcp_adapter import build_mcp
 
 # V3 has a single ordinary-turn protocol. Never select legacy modes.
 store = Engine(os.getenv("CHATNOVELLA_V3_DATA_DIR", "./.novella_v3_data"),
                scene_context_enabled=False, scene_review_enabled=False,
-               file_stream_enabled=True)
+               file_stream_enabled=True,
+               dynamic_context_enabled=os.getenv("CHATNOVELLA_V3_DYNAMIC_CONTEXT", "1") != "0")
 mcp = build_mcp(lambda: store)
 mcp_app = mcp.streamable_http_app()
 
@@ -113,6 +114,19 @@ def start_file_turn(sid: str, body: dict):
 def select_file_participants(sid: str, body: dict):
     return file_stream.participants(store, sid, body["packet_id"], body["request_id"],
                                     body["participants"], body.get("new_characters"))
+
+
+@app.post("/v3/novels/{sid}/file-turn/context")
+def submit_dynamic_context(sid: str, body: dict):
+    return dynamic_context.submit(store, sid, body["packet_id"], body["request_id"],
+                                  body["scene_context"])
+
+
+@app.post("/v3/novels/{sid}/file-turn/source")
+def load_dynamic_source(sid: str, body: dict):
+    return dynamic_context.source(store, sid, body["packet_id"], body["request_id"],
+                                  body["source"], body.get("character_id"),
+                                  body.get("chunk_index", 0), body.get("raw", False))
 
 
 @app.post("/v3/novels/{sid}/file-turn/seal")

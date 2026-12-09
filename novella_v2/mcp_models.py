@@ -171,6 +171,24 @@ class CanonUpdate(Model):
     evidence: Annotated[str, Field(min_length=8, max_length=400)]
 
 
+class KnowledgeRecipient(Model):
+    facts: Annotated[list[str], Field(min_length=1)]
+    channel: Literal["heard", "saw", "read", "experienced", "inferred", "reported"]
+    reason: Annotated[str, Field(min_length=3, max_length=500)]
+
+
+class KnowledgeReviewItem(Model):
+    source: Annotated[str, Field(min_length=3, max_length=400)]
+    recipients: dict[str, KnowledgeRecipient]
+    excluded: dict[str, str]
+
+
+class KnowledgeReviewSegment(Model):
+    segment: Annotated[int, Field(ge=0)]
+    note: Annotated[str, Field(min_length=3, max_length=1000)]
+    items: list[KnowledgeReviewItem]
+
+
 class Turn(Model):
     request_id: RequestId
     expected_version: Version
@@ -182,6 +200,7 @@ class Turn(Model):
     participants: list[str]
     state: State
     knowledge: list[Knowledge]
+    knowledge_review: list[KnowledgeReviewSegment] | None = None
     events: Annotated[list[Event], Field(min_length=1)]
     canon_updates: list[CanonUpdate] = Field(default_factory=list)
     relations: list[FamiliarityChange | FeelingChange]

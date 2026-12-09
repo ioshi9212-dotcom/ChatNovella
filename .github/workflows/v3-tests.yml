@@ -1,7 +1,9 @@
 name: Check ChatNovella V3
 on:
   push:
-    branches: [feature/chatnovella-v3-live-canon]
+    branches: [feature/chatnovella-v3-live-canon, feature/v3-dynamic-scene-context]
+  pull_request:
+    branches: [2.0.1.V3]
 jobs:
   v3:
     runs-on: ubuntu-latest
@@ -12,7 +14,7 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r novella_v2/requirements.txt
       - run: python -m compileall -q novella_v2
-      - run: python -m unittest novella_v2.tests.test_v3_live_canon -v
+      - run: python -m unittest novella_v2.tests.test_v3_live_canon novella_v2.tests.test_v3_dynamic_context -v
       - name: Import V3 service
         env:
           CHATNOVELLA_V3_DATA_DIR: ./ci_v3_data
