@@ -15,7 +15,7 @@ from .mcp_adapter import build_mcp
 store = Engine(os.getenv("CHATNOVELLA_V3_DATA_DIR", "./.novella_v3_data"),
                scene_context_enabled=False, scene_review_enabled=False,
                file_stream_enabled=True,
-               dynamic_context_enabled=os.getenv("CHATNOVELLA_V3_DYNAMIC_CONTEXT", "1") != "0")
+               dynamic_context_enabled=False, external_canon_enabled=True)
 mcp = build_mcp(lambda: store)
 mcp_app = mcp.streamable_http_app()
 
