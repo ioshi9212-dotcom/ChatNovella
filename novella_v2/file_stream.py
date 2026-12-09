@@ -50,6 +50,7 @@ def _manifest(engine, packet, meta, reused=False):
     result = engine._manifest(packet, meta["audit_due"], reused)
     result["file_stream"] = True
     result["dynamic_context_enabled"] = bool(packet.get("dynamic_context"))
+    result["external_canon_enabled"] = bool(packet.get("external_canon"))
     result.pop("chunk_hashes", None)
     result.pop("sha256", None)
     result["documents"] = packet["documents"]
@@ -75,7 +76,8 @@ def _check(engine, path, meta, packet_id, request_id):
          "STREAM_MODE", "File stream requires collector and strict review disabled")
     need((path / "system" / "file_stream" / packet["id"]).is_dir(),
          "PACKET_CHANGED", "File snapshots missing")
-    need(bool(packet.get("dynamic_context")) == engine.dynamic_context_enabled,
+    need(bool(packet.get("dynamic_context")) == engine.dynamic_context_enabled and
+         bool(packet.get("external_canon")) == engine.external_canon_enabled,
          "CONTEXT_MODE_CHANGED", "Restart the same logical request in the current context mode")
     if packet["phase"] == "stream_skin":
         check_reminder(engine, meta, packet)
@@ -146,6 +148,10 @@ def start(engine, sid, reader_text, request_id):
         docs = [("rules.md", rules), ("novel.md", novel),
                 ("timeline.md", memory_views.read(engine, path, "timeline.md", views)), ("state.md", engine._read(path, "state.md")),
                 ("relationships.md", relations), ("open_threads.md", arcs), ("hooks.md", ledger)]
+        if engine.external_canon_enabled:
+            docs = [(name, text) for name, text in docs if name not in ("novel.md", "state.md")]
+            docs[1:1] = [("state.md", engine._read(path, "state.md")),
+                         ("canon_changes.json", engine.external_canon_changes(path))]
         docs += [(f"history/{row['turn']}.json", dump(row)) for row in recent]
         docs += [("knowledge/pov.md", memory_views.read(engine, path, "knowledge/pov.md", views))]
         if engine.dynamic_context_enabled:
@@ -162,6 +168,7 @@ def start(engine, sid, reader_text, request_id):
              "source_signature": engine._source_signature(path, set(), "turn"),
              "instructions_mode": LEGACY_MODE, "file_stream": True, "phase": "stream_world",
              "dynamic_context": engine.dynamic_context_enabled,
+             "external_canon": engine.external_canon_enabled,
              "rules_sha256": digest(rules), "skin_sha256": digest(skin),
              "scene_review_enabled": False, "skin_chunk_start": None,
              "hashes": [], "received": [], "offsets": [], "documents": []}
@@ -250,11 +257,15 @@ def audit_packet(engine, path, meta, context, signature, request_id, rules_sha, 
     views = memory_views.load(engine, path)
     files = context["files"]
     docs = [("rules.md", context["rules"]["content"])]
+    if engine.external_canon_enabled:
+        docs.append(("canon_changes.json", engine.external_canon_changes(path)))
     for name in ("novel.md", "timeline.md", "state.md", "relationships.md", "open_threads.md", "hooks.md"):
+        if engine.external_canon_enabled and name == "novel.md":
+            continue
         text = files[name]
         docs.append((name, memory_views.project(text, views.get(name)) if name == "timeline.md" else text))
     for name, text in files.items():
-        if name in {n for n, _ in docs}:
+        if name in {n for n, _ in docs} or (engine.external_canon_enabled and name in ("novel.md", "original.txt")):
             continue
         docs.append((name, memory_views.project(text, views.get(name)) if name.startswith("knowledge/") else text))
     docs += [(f"history/{row['turn']}.json", dump(row)) for row in context["recent_scenes"]]
@@ -266,7 +277,7 @@ def audit_packet(engine, path, meta, context, signature, request_id, rules_sha, 
          "instructions_mode": LEGACY_MODE, "file_stream": True, "phase": "stream_audit",
          "rules_sha256": rules_sha, "skin_sha256": None, "skin_chunk_start": None,
          "scene_review_enabled": False, "new_characters": {}, "story_plan": None,
-         "audit_story_ids": audit_ids, "hashes": [], "received": [], "offsets": [],
+         "audit_story_ids": audit_ids, "external_canon": engine.external_canon_enabled, "hashes": [], "received": [], "offsets": [],
          "documents": [], "read_token": secrets.token_hex(24)}
     _append(engine, path, p, docs, reset=True)
     atomic(path / "system/meta.json", dump({**meta, "packet": p}))
