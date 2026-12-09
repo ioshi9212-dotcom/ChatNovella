@@ -49,9 +49,13 @@ def check_reminder(engine, meta, packet):
 def _manifest(engine, packet, meta, reused=False):
     result = engine._manifest(packet, meta["audit_due"], reused)
     result["file_stream"] = True
+    result["dynamic_context_enabled"] = bool(packet.get("dynamic_context"))
     result.pop("chunk_hashes", None)
     result.pop("sha256", None)
     result["documents"] = packet["documents"]
+    if packet.get("dynamic_context"):
+        result["scene_context_required"] = not bool(packet.get("scene_context_sha256"))
+        result["scene_context_chars"] = packet.get("scene_context_chars", 0)
     if "cast" in packet:
         result["cast"] = packet["cast"]
     result["ready_to_write"] = packet["phase"] == "stream_skin" and result["all_chunks_read"]
@@ -71,6 +75,8 @@ def _check(engine, path, meta, packet_id, request_id):
          "STREAM_MODE", "File stream requires collector and strict review disabled")
     need((path / "system" / "file_stream" / packet["id"]).is_dir(),
          "PACKET_CHANGED", "File snapshots missing")
+    need(bool(packet.get("dynamic_context")) == engine.dynamic_context_enabled,
+         "CONTEXT_MODE_CHANGED", "Restart the same logical request in the current context mode")
     if packet["phase"] == "stream_skin":
         check_reminder(engine, meta, packet)
     need(packet["source_signature"] == engine._source_signature(
@@ -109,7 +115,7 @@ def start(engine, sid, reader_text, request_id):
                 return _manifest(engine, current, meta, True)
             except EngineError as exc:
                 if exc.code not in {"PACKET_EXPIRED", "PACKET_CHANGED", "SOURCE_CHANGED",
-                                    "RULES_VERSION_CHANGED", "SKIN_VERSION_CHANGED"}:
+                                    "RULES_VERSION_CHANGED", "SKIN_VERSION_CHANGED", "CONTEXT_MODE_CHANGED"}:
                     raise
                 # Rebuild only when the original snapshot truly expired.
                 # Keep the same logical request ID and reader input.
@@ -142,11 +148,20 @@ def start(engine, sid, reader_text, request_id):
                 ("relationships.md", relations), ("open_threads.md", arcs), ("hooks.md", ledger)]
         docs += [(f"history/{row['turn']}.json", dump(row)) for row in recent]
         docs += [("knowledge/pov.md", memory_views.read(engine, path, "knowledge/pov.md", views))]
+        if engine.dynamic_context_enabled:
+            # State and the first complete artistic instruction precede collection.
+            # Keep original source documents, never a summary of a previous context.
+            by_name = dict(docs)
+            first_names = ["rules.md", "state.md"]
+            docs = [(name, by_name[name]) for name in first_names] + [
+                ("skin_builder_initial.md", skin)] + [
+                (name, text) for name, text in docs if name not in first_names]
         p = {"id": secrets.token_hex(16), "kind": "turn", "version": meta["version"],
              "reader_text": reader_text, "request_id": request_id, "participants": [],
              "new_characters": {}, "cast": json.loads(engine._read(path, "system/cast.json")),
              "source_signature": engine._source_signature(path, set(), "turn"),
              "instructions_mode": LEGACY_MODE, "file_stream": True, "phase": "stream_world",
+             "dynamic_context": engine.dynamic_context_enabled,
              "rules_sha256": digest(rules), "skin_sha256": digest(skin),
              "scene_review_enabled": False, "skin_chunk_start": None,
              "hashes": [], "received": [], "offsets": [], "documents": []}
@@ -184,6 +199,10 @@ def participants(engine, sid, packet_id, request_id, ids, proposals=None):
             p["phase"] = "stream_characters"
         need(len(p["received"]) == len(p["hashes"]), "PACKET_INCOMPLETE",
              "Read every current full-text chunk before selecting additional participants")
+        if p.get("dynamic_context"):
+            # A changed cast invalidates the collected character dossiers.
+            for key in ("scene_context", "scene_context_sha256", "scene_context_chars"):
+                p.pop(key, None)
         p["new_characters"].update(proposed)
         docs = []
         views = memory_views.load(engine, path)
@@ -210,8 +229,15 @@ def seal(engine, sid, packet_id, request_id, story_plan=None):
             return _manifest(engine, p, meta, True)
         need(p["phase"] == "stream_characters" and len(p["received"]) == len(p["hashes"]),
              "PACKET_INCOMPLETE", "Read the full world and selected personal knowledge first")
+        if p.get("dynamic_context"):
+            need(bool(p.get("scene_context_sha256")), "SCENE_CONTEXT_REQUIRED",
+                 "Submit structured context for POV and the selected NPCs before sealing")
         p["artistic_start"] = len(p["hashes"])
         p["author_reminder_sha256"] = None
+        if p.get("dynamic_context"):
+            _append(engine, path, p, [
+                ("state_final.md", engine._read(path, "state.md")),
+                ("scene_context.json", p["scene_context"])])
         p["skin_chunk_start"] = len(p["hashes"])
         p["phase"] = "stream_skin"
         p["read_token"] = secrets.token_hex(24)

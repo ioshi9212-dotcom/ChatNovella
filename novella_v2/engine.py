@@ -440,7 +440,8 @@ def _speech_knowledge_flags(novel: str, scene: str, relationships: dict) -> list
 class Engine:
     def __init__(self, root: str | Path, instructions: str | Path | None = None,
                  *, scene_review_enabled: bool | None = None,
-                 scene_context_enabled: bool = False, file_stream_enabled: bool = False):
+                 scene_context_enabled: bool = False, file_stream_enabled: bool = False,
+                 dynamic_context_enabled: bool = False):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.instructions = Path(instructions or Path(__file__).parent)
@@ -452,6 +453,9 @@ class Engine:
         self.scene_review_enabled = scene_review_enabled
         self.scene_context_enabled = scene_context_enabled
         self.file_stream_enabled = file_stream_enabled
+        self.dynamic_context_enabled = dynamic_context_enabled
+        if dynamic_context_enabled and not file_stream_enabled:
+            raise ValueError('Dynamic context requires file stream')
         if file_stream_enabled and (scene_context_enabled or scene_review_enabled):
             raise ValueError('File stream is incompatible with Collector or strict Review')
 
@@ -493,6 +497,7 @@ class Engine:
             "refresh_policy": "file_stream" if self.file_stream_enabled else CONTEXT_MODE if self.scene_context_enabled else LEGACY_MODE,
                     **({"file_stream_enabled": True} if self.file_stream_enabled else {}),
             "scene_context_enabled": self.scene_context_enabled,
+            "dynamic_context_enabled": self.dynamic_context_enabled,
             **({"scene_builder": {"content": builder, "sha256": digest(builder), "chars": len(builder)}}
                if self.scene_context_enabled else {}),
             "scene_review_enabled": self.scene_review_enabled,
@@ -507,6 +512,7 @@ class Engine:
             "skin_builder_empty": data["skin_builder"]["empty"],
             **({"file_stream_enabled": True} if self.file_stream_enabled else {}),
             "scene_context_enabled": self.scene_context_enabled,
+            "dynamic_context_enabled": self.dynamic_context_enabled,
             **({"scene_builder_sha256": data["scene_builder"]["sha256"]}
                if self.scene_context_enabled else {}),
             "scene_review_enabled": self.scene_review_enabled,
@@ -1647,7 +1653,7 @@ class Engine:
                     "knowledge", "events", "relations"}
         need(isinstance(data, dict) and required <= set(data) and
              set(data) <= required | {"chunk_hashes", "read_token", "scene_segments", "thread_updates", "hook_updates", "scene_access",
-                                       "new_character_evidence", "canon_updates"},
+                                       "new_character_evidence", "canon_updates", "knowledge_review"},
              "TURN_FIELDS", "Turn payload has fixed storage fields")
         req = data["request_id"]
         need(isinstance(req, str) and 1 <= len(req) <= 100, "REQUEST_ID", "Invalid request id")
@@ -1682,6 +1688,9 @@ class Engine:
             if packet.get("file_stream"):
                 from .file_stream import verify_snapshot
                 verify_snapshot(path, packet)
+                if self.dynamic_context_enabled:
+                    need(packet.get("dynamic_context") and packet.get("scene_context_sha256"),
+                         "SCENE_CONTEXT_REQUIRED", "Submit and read the current structured context before saving")
             else:
                 need(packet.get("packet_stamp") == self._packet_stamp(path),
                      "PACKET_CHANGED", "Prepared context bytes changed before commit")
@@ -1867,6 +1876,10 @@ class Engine:
                     created_files.append(memory)
             need(isinstance(data["knowledge"], list), "KNOWLEDGE_TYPE",
                  "Knowledge entries must be a list")
+            if self.dynamic_context_enabled:
+                from .dynamic_context import validate_knowledge_review
+                validate_knowledge_review(data["narration"], segments, data["knowledge"],
+                                          data.get("knowledge_review"))
             knowledge_rows: list[dict] = []
             for entry in data["knowledge"]:
                 need(isinstance(entry, dict) and set(entry) == {"owner", "fact", "source"},
@@ -1941,6 +1954,7 @@ class Engine:
                       "participants": list(used), "scene_access": access,
                       **({"scene_segments": segments} if segments else {}),
                       "knowledge": knowledge_rows,
+                      **({"knowledge_review": data["knowledge_review"]} if self.dynamic_context_enabled else {}),
                       "events": data["events"], "relations": data["relations"],
                       "thread_updates": thread_changes,
                       "hook_updates": hook_changes,
