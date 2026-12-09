@@ -441,7 +441,7 @@ class Engine:
     def __init__(self, root: str | Path, instructions: str | Path | None = None,
                  *, scene_review_enabled: bool | None = None,
                  scene_context_enabled: bool = False, file_stream_enabled: bool = False,
-                 dynamic_context_enabled: bool = False):
+                 dynamic_context_enabled: bool = False, external_canon_enabled: bool = False):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.instructions = Path(instructions or Path(__file__).parent)
@@ -454,6 +454,9 @@ class Engine:
         self.scene_context_enabled = scene_context_enabled
         self.file_stream_enabled = file_stream_enabled
         self.dynamic_context_enabled = dynamic_context_enabled
+        self.external_canon_enabled = external_canon_enabled
+        if external_canon_enabled and (not file_stream_enabled or dynamic_context_enabled):
+            raise ValueError('External canon requires plain file stream')
         if dynamic_context_enabled and not file_stream_enabled:
             raise ValueError('Dynamic context requires file stream')
         if file_stream_enabled and (scene_context_enabled or scene_review_enabled):
@@ -498,6 +501,7 @@ class Engine:
                     **({"file_stream_enabled": True} if self.file_stream_enabled else {}),
             "scene_context_enabled": self.scene_context_enabled,
             "dynamic_context_enabled": self.dynamic_context_enabled,
+            "external_canon_enabled": self.external_canon_enabled,
             **({"scene_builder": {"content": builder, "sha256": digest(builder), "chars": len(builder)}}
                if self.scene_context_enabled else {}),
             "scene_review_enabled": self.scene_review_enabled,
@@ -513,6 +517,7 @@ class Engine:
             **({"file_stream_enabled": True} if self.file_stream_enabled else {}),
             "scene_context_enabled": self.scene_context_enabled,
             "dynamic_context_enabled": self.dynamic_context_enabled,
+            "external_canon_enabled": self.external_canon_enabled,
             **({"scene_builder_sha256": data["scene_builder"]["sha256"]}
                if self.scene_context_enabled else {}),
             "scene_review_enabled": self.scene_review_enabled,
@@ -770,6 +775,16 @@ class Engine:
                          "HISTORY_INTEGRITY", "Invalid rollback marker")
                     active.pop()
         return active
+
+    def external_canon_changes(self, path: Path) -> str:
+        # Derive from committed active history: rollback automatically removes deltas.
+        rows = []
+        for turn in self._active(path):
+            for patch in turn.get("canon_updates", []):
+                rows.append({"turn": turn["turn"], "change": patch})
+            for npc in turn.get("new_characters", []):
+                rows.append({"turn": turn["turn"], "new_character": npc})
+        return dump({"priority": "Apply confirmed changes in turn order over the external author questionnaire; later changes win. State is current physical reality.", "changes": rows})
 
     @staticmethod
     def _source_signature(path: Path, relevant: set[str], kind: str) -> list[list]:
@@ -1859,10 +1874,14 @@ class Engine:
                     old, replacement, reason, evidence = (patch[k] for k in ("old", "new", "reason", "evidence"))
                     need(0 < len(old) <= 1000 and 0 < len(replacement) <= 1000
                          and old != replacement and old.strip() and replacement.strip()
-                         and updated.count(old) == 1 and 8 <= len(reason.strip()) <= 500
+                         and (self.external_canon_enabled or updated.count(old) == 1) and 8 <= len(reason.strip()) <= 500
                          and 8 <= len(evidence) <= 400 and evidence in data["narration"],
                          "CANON_PATCH", "Unique exact fragment and evidence from final scene required")
-                    updated = updated.replace(old, replacement, 1)
+                    if updated.count(old) == 1:
+                        updated = updated.replace(old, replacement, 1)
+                    elif self.external_canon_enabled:
+                        # External baseline may not be stored; retain the evidenced delta in history.
+                        pass
                 files["novel.md"] = self._with_new_cast(updated, new_npcs)
                 if new_npcs:
                     before["system/cast.json"] = self._read(path, "system/cast.json")
@@ -1876,7 +1895,7 @@ class Engine:
                     created_files.append(memory)
             need(isinstance(data["knowledge"], list), "KNOWLEDGE_TYPE",
                  "Knowledge entries must be a list")
-            if self.dynamic_context_enabled:
+            if self.dynamic_context_enabled or (self.external_canon_enabled and data.get("knowledge_review") is not None):
                 from .dynamic_context import validate_knowledge_review
                 validate_knowledge_review(data["narration"], segments, data["knowledge"],
                                           data.get("knowledge_review"))
@@ -1954,7 +1973,7 @@ class Engine:
                       "participants": list(used), "scene_access": access,
                       **({"scene_segments": segments} if segments else {}),
                       "knowledge": knowledge_rows,
-                      **({"knowledge_review": data["knowledge_review"]} if self.dynamic_context_enabled else {}),
+                      **({"knowledge_review": data["knowledge_review"]} if data.get("knowledge_review") is not None else {}),
                       "events": data["events"], "relations": data["relations"],
                       "thread_updates": thread_changes,
                       "hook_updates": hook_changes,
