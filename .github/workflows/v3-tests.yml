@@ -1,7 +1,7 @@
 name: Check ChatNovella V3
 on:
   push:
-    branches: [feature/chatnovella-v3-live-canon, feature/v3-dynamic-scene-context]
+    branches: [feature/chatnovella-v3-live-canon, feature/v3-dynamic-scene-context, feature/v3-external-canon-test]
   pull_request:
     branches: [2.0.1.V3]
 jobs:
