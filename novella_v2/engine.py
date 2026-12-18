@@ -19,6 +19,7 @@ import re
 import secrets
 import shutil
 import tempfile
+import zlib
 from typing import Any
 
 from . import relations as relationship_store
@@ -156,9 +157,14 @@ def atomic(path: Path, content: str) -> None:
             os.unlink(name)
 
 
+def rollback_deletable(name: str) -> bool:
+    return name == "system/memory_views.json" or (bool(re.fullmatch(
+        r"(?:characters|knowledge)/[a-z][a-z0-9_]{1,49}\.md", name))
+        and not name.endswith("/pov.md"))
+
+
 def remove_character_file(path: Path, name: str) -> None:
-    need(bool(re.fullmatch(r"(?:characters|knowledge)/[a-z][a-z0-9_]{1,49}\.md", name))
-         and not name.endswith("/pov.md"), "DELETE_PATH", "Only new NPC files can be removed")
+    need(rollback_deletable(name), "DELETE_PATH", "Only rollback-managed files can be removed")
     target = path / name
     target.unlink(missing_ok=True)
     if target.parent.exists():
@@ -569,8 +575,7 @@ class Engine:
         appends = appends or {}
         deletes = deletes or []
         need(len(deletes) == len(set(deletes)) and all(
-            bool(re.fullmatch(r"(?:characters|knowledge)/[a-z][a-z0-9_]{1,49}\.md", n))
-            and not n.endswith("/pov.md") and n not in files and n not in appends
+            rollback_deletable(n) and n not in files and n not in appends
             for n in deletes), "DELETE_PATH", "Invalid new NPC rollback files")
         for name in files:
             need(safe_rel(name) and name not in appends, "PATH_NOT_ALLOWED",
@@ -2009,6 +2014,7 @@ class Engine:
             new["requests"][req] = {"hash": request_hash,
                                     "result": {k: v for k, v in result.items()
                                                if k != "narration"}}
+            record["pre_checkpoint"] = self._save_checkpoint(path, meta)
             record["request_hash"] = request_hash
             record["saved_result"] = new["requests"][req]["result"]
             _remember_request(new, req)
@@ -2016,13 +2022,123 @@ class Engine:
                         appends={"history.jsonl": dump(record) + "\n"})
             return result
 
+    @staticmethod
+    def _checkpoint_names(path: Path) -> set[str]:
+        names = {"state.md", "relationships.md", "timeline.md", "novel.md",
+                 "open_threads.md", "hooks.md", "system/cast.json", "system/audit.jsonl"}
+        for directory in ("knowledge", "characters"):
+            names.update(directory + "/" + p.name for p in (path / directory).glob("*.md")
+                         if safe_rel(directory + "/" + p.name))
+        if (path / "system/memory_views.json").is_file():
+            names.add("system/memory_views.json")
+        # Older sessions may lack optional legacy plot documents.
+        return {name for name in names if (path / name).is_file()}
+
+    def _save_checkpoint(self, path: Path, meta: dict) -> str:
+        """Content-addressed compressed backup, never exposed to the writer.
+        Written before the transaction; an orphan on failure is harmless.
+        """
+        files = {name: self._read(path, name) for name in self._checkpoint_names(path)}
+        raw = dump({"session_id": meta["session_id"], "turn": meta["turn"],
+                    "version": meta["version"], "audit_due": meta["audit_due"],
+                    "first_seen": self._first_seen(path, meta),
+                    "story_audit_cursor": meta.get("story_audit_cursor", 0),
+                    "card_hashes": meta.get("card_hashes", {}), "files": files})
+        ref = digest(raw)
+        target = path / "system/checkpoints" / (ref + ".z")
+        if not target.is_file():
+            atomic(target, base64.b64encode(zlib.compress(raw.encode("utf-8"), 6)).decode("ascii"))
+        return ref
+
+    def _load_checkpoint(self, path: Path, ref: str, sid: str, target: int) -> dict:
+        need(isinstance(ref, str) and bool(re.fullmatch(r"[0-9a-f]{64}", ref)),
+             "ROLLBACK_UNAVAILABLE", "No exact checkpoint for this historical turn")
+        try:
+            encoded = (path / "system/checkpoints" / (ref + ".z")).read_bytes()
+            raw = zlib.decompress(base64.b64decode(encoded, validate=True)).decode("utf-8")
+            need(digest(raw) == ref, "ROLLBACK_CHECKPOINT", "Checkpoint checksum mismatch")
+            snap = json.loads(raw)
+        except (OSError, ValueError, zlib.error) as exc:
+            raise EngineError("ROLLBACK_CHECKPOINT", "Checkpoint missing or damaged; no changes made") from exc
+        need(snap["session_id"] == sid and snap["turn"] == target,
+             "ROLLBACK_CHECKPOINT", "Checkpoint is for a different session or turn")
+        return snap
+
+    def _rollback_to(self, path: Path, meta: dict, target: int, reason: str) -> dict:
+        need(type(target) is int and 0 <= target < meta["turn"],
+             "ROLLBACK_RANGE", "Target must be between 0 and current turn minus one")
+        active = self._active(path)
+        need(len(active) == meta["turn"] and
+             all(row["turn"] == i for i, row in enumerate(active, 1)),
+             "HISTORY_INTEGRITY", "Active turn history is incomplete")
+        cancelled = active[target:]
+        # The pre-turn checkpoint of target+1 includes any completed audit
+        # or explicit memory repair at target, but nothing from later turns.
+        ref = cancelled[0].get("pre_checkpoint")
+        snap = self._load_checkpoint(path, ref, meta["session_id"], target)
+        files = deepcopy(snap["files"])
+        mandatory = {"state.md", "relationships.md", "timeline.md", "novel.md",
+                     "system/cast.json", "system/audit.jsonl", "knowledge/pov.md",
+                     "open_threads.md", "hooks.md"}
+        need(mandatory <= set(files) and all(safe_rel(n) and n != "history.jsonl"
+             and isinstance(v, str) for n, v in files.items()),
+             "ROLLBACK_CHECKPOINT", "Checkpoint does not contain complete working memory")
+        need(json.loads(files["state.md"])["turn"] == target and
+             digest(json.loads(files["relationships.md"])["rules"]) == meta["relation_rule_hash"],
+             "ROLLBACK_CHECKPOINT", "Checkpoint state or immutable relationship rule is invalid")
+        deletes = sorted(self._checkpoint_names(path) - set(files))
+        need(all(rollback_deletable(n) for n in deletes),
+             "ROLLBACK_CHECKPOINT", "Checkpoint would remove a required document")
+        backup = self._save_checkpoint(path, meta)
+        new = deepcopy(meta)
+        new.update(version=meta["version"] + 1, turn=target,
+                   audit_due=snap["audit_due"], first_seen=snap["first_seen"],
+                   story_audit_cursor=snap["story_audit_cursor"],
+                   card_hashes=snap["card_hashes"],
+                   novel_hash=digest(files["novel.md"]),
+                   relationship_file_hash=digest(files["relationships.md"]),
+                   hook_file_hash=digest(files["hooks.md"]),
+                   last_undo=None, packet=None, scene_review=None)
+        for key in tuple(new):
+            if key.startswith("director_"):
+                del new[key]
+        markers = []
+        for row in reversed(cancelled):
+            req = row["request_id"]
+            if req in new["requests"]:
+                new["requests"][req]["reverted"] = True
+            markers.append(dump({"kind": "rollback", "reverts": req,
+                                 "reason": reason, "turn": row["turn"],
+                                 "backup_checkpoint": backup}))
+        self._write(path, meta, files, new,
+                    appends={"history.jsonl": "\n".join(markers) + "\n"}, deletes=deletes)
+        return {"rolled_back": True, "turn": target, "version": new["version"],
+                "audit_due": new["audit_due"], "cancelled_turns": len(cancelled)}
+
     def rollback(self, sid: str, expected_version: int,
                  request_id: str, reason: str) -> dict:
         with self._locked(sid) as (path, meta):
             self._version(meta, expected_version)
             undo = meta.get("last_undo")
-            need(undo is not None and undo["request_id"] == request_id and
-                 isinstance(reason, str) and reason.strip(), "ROLLBACK_LAST_ONLY",
+            need(isinstance(reason, str) and reason.strip(),
+                 "ROLLBACK_REASON", "Explicit reader request and reason required")
+            selector = re.fullmatch(r"rollback-to:([0-9]{1,12})", request_id)
+            if selector and (undo is None or undo["request_id"] != request_id):
+                target = int(selector.group(1))
+                # Preserve exact legacy one-turn undo when no checkpoint exists.
+                if target == meta["turn"] - 1 and undo is not None:
+                    active = _recent_turns(path, 1)
+                    if not active or not active[0].get("pre_checkpoint"):
+                        request_id = undo["request_id"]
+                    else:
+                        return self._rollback_to(path, meta, target, reason)
+                else:
+                    return self._rollback_to(path, meta, target, reason)
+            if undo is None and meta["turn"] > 0:
+                recent = _recent_turns(path, 1)
+                if recent and recent[0]["request_id"] == request_id and recent[0].get("pre_checkpoint"):
+                    return self._rollback_to(path, meta, meta["turn"] - 1, reason)
+            need(undo is not None and undo["request_id"] == request_id, "ROLLBACK_LAST_ONLY",
                  "Rollback requires exact last turn request id and reason")
             files = deepcopy(undo["before"])
             created_files = undo.get("created_files", [])
