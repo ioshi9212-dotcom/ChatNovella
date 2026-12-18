@@ -223,7 +223,7 @@ class V3Test(unittest.TestCase):
         self.assertIn("Лекси", (self.path / "novel.md").read_text())
         self.assertTrue((self.path / "knowledge/lexi.md").exists())
         self.assertFalse((self.path / "characters").exists())
-        self.engine.rollback(self.sid, saved["version"], req, "Проверка отката")
+        self.engine.rollback(self.sid, saved["version"], "rollback-to:0", "Проверка отката")
         self.assertFalse((self.path / "knowledge/lexi.md").exists())
         self.assertEqual((self.path / "novel.md").read_bytes(), self.original.encode())
 
