@@ -133,6 +133,7 @@ class V3Test(unittest.TestCase):
         self.assertEqual(err.exception.code, "EVENT_REQUIRED")
 
     def test_sixty_turns_with_four_audits(self):
+        checkpoint_15 = None
         for n in range(1, 61):
             req = "long-" + str(n)
             p, token, world, *_ = self.packet(request=req)
@@ -158,10 +159,45 @@ class V3Test(unittest.TestCase):
                     domains.append("long_term")
                 self.assertTrue(self.engine.audit(self.sid, audit["version"], audit["packet_id"], None,
                     {key: "Проверено" for key in domains}, read_token=last["read_token"])["audited"])
+                if n == 15:
+                    checkpoint_15 = {name: (self.path / name).read_bytes()
+                                     for name in self.engine._checkpoint_names(self.path)}
         self.assertEqual(self.engine.status(self.sid)["turn"], 60)
         timeline = (self.path / "timeline.md").read_text()
         self.assertEqual(timeline.count("Участники:"), 60)
         self.assertEqual((self.path / "novel.md").read_bytes(), self.original.encode())
+        # Roll back across three completed audits, beyond the receipt cache.
+        old = self.engine.status(self.sid)
+        ref = self.engine._active(self.path)[15]["pre_checkpoint"]
+        cp = self.path / "system/checkpoints" / (ref + ".z")
+        content = cp.read_bytes()
+        cp.write_bytes(b"broken")
+        with self.assertRaises(EngineError) as err:
+            self.engine.rollback(self.sid, old["version"], "rollback-to:15", "Reader request")
+        self.assertEqual(err.exception.code, "ROLLBACK_CHECKPOINT")
+        self.assertEqual(self.engine.status(self.sid), old)
+        self.assertEqual((self.path / "timeline.md").read_text().count("Участники:"), 60)
+        cp.write_bytes(content)
+        result = self.engine.rollback(self.sid, old["version"], "rollback-to:15", "Reader request")
+        self.assertEqual(result["turn"], 15)
+        self.assertEqual(result["cancelled_turns"], 45)
+        self.assertEqual(result["audit_due"], 0)
+        self.assertGreater(result["version"], old["version"])
+        self.assertEqual({name: (self.path / name).read_bytes()
+                          for name in self.engine._checkpoint_names(self.path)}, checkpoint_15)
+        self.assertEqual([r["turn"] for r in self.engine._active(self.path)], list(range(1, 16)))
+        archive = [json.loads(line) for line in (self.path / "history.jsonl").read_text().splitlines()]
+        self.assertEqual(len([r for r in archive if r["kind"] == "turn"]), 60)
+        self.assertEqual(len([r for r in archive if r["kind"] == "rollback"]), 45)
+        # The next saved turn is 16, with a fresh request id.
+        p, token, *_ = self.packet(request="new-16")
+        data = self.turn(p, token, request="new-16", number=16)
+        data["canon_updates"] = []
+        data["knowledge"] = []
+        self.assertEqual(self.engine.commit(self.sid, data)["turn"], 16)
+        # Repeated rollback remains possible after replacing the cancelled branch.
+        version = self.engine.status(self.sid)["version"]
+        self.assertEqual(self.engine.rollback(self.sid, version, "rollback-to:14", "Reader request")["turn"], 14)
 
     def test_new_character_is_registered_only_on_commit_and_rollback(self):
         req = "new-npc"
