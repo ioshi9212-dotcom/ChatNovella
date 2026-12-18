@@ -39,7 +39,6 @@ via backfill_v3_hooks (origin_turn=0, exact source, arc_repairs if needed).
 No invented deadlines. Keep source timing clauses verbatim when parser cannot
 recognize them. For older sessions recover missing memory only from real
 author or archived exact evidence; preserve identity and archive.
-Rollback only on explicit reader request with current version and exact last
-saved request_id. Never create a replacement session or rewrite history.
+Rollback only on explicit reader request. Get current version via get_v3_status. For rollback to the end of turn N, call rollback_v3_turn with request_id="rollback-to:N" (e.g. rollback-to:15), expected_version and the reader's exact command as reason. N=0 means opening. Exact last saved request_id still supports single undo. A missing historical checkpoint must be reported, not reconstructed. Do not create a game turn, chain destructive calls, create a replacement session or rewrite history. After success discard cancelled events from working context and use a fresh server packet; run any required audit.
 Rules govern mechanics; Skin Builder governs artistic writing. Do not expose
 service material as narration. Use actual complete rules on every turn.
