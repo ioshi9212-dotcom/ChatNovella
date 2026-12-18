@@ -272,7 +272,7 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
     async def rollback_v3_turn(
         session_id: SessionId, expected_version: Version, request_id: RequestId, reason: str,
     ) -> dict[str, Any]:
-        """Only on explicit reader request, roll back the exact last saved request_id using current version. Restore documents; retain cancelled scene in archive."""
+        """Only on explicit reader request, use current version and exact last saved request_id for single undo, or request_id="rollback-to:N" to restore the end of turn N (0 = opening). Requires a stored checkpoint; all later scenes are archived. No new game turn."""
         return await call("rollback", session_id, expected_version, request_id, reason)
 
     return server
