@@ -109,6 +109,13 @@ def normalize(raw: dict, cast: set[str]) -> dict:
             "npc_to_npc": npc_links}
 
 
+def participant_scope(item: dict, participants: set[str]) -> bool:
+    """Only the witness is required for one-way awareness of an absent person."""
+    src, dst = item["source"], item["target"]
+    return (src == "pov" or src in participants) and (
+        dst == "pov" or dst in participants or item.get("status") == "aware")
+
+
 def update(existing: dict, updates: list[dict], cast: set[str],
            participants: set[str], narration: str = "") -> dict:
     """Apply only real changes. First acquaintance and initial metric are distinct.
@@ -138,9 +145,8 @@ def update(existing: dict, updates: list[dict], cast: set[str],
               "Relationship change has unknown owner or target")
         # Participants are actors who truly took part in the scene, including
         # those connected by phone, reflection, another canon ability, etc.
-        check((src == "pov" or src in participants) and
-              (dst == "pov" or dst in participants),
-              "Only participants who physically or remotely took part may change relations")
+        check(participant_scope(item, participants),
+              "Relationship owner must participate; absent target allowed only for one-way awareness")
         _word(item["reason"], 180, "Relationship change reason")
         if has_status:
             check(item["status"] in STATUSES, "Unknown acquaintance status")
@@ -165,6 +171,9 @@ def update(existing: dict, updates: list[dict], cast: set[str],
         src, dst, new = item["source"], item["target"], item["status"]
         previous = result["familiarity"].get(src, {}).get(dst, "unaware")
         check(new != previous, "No-op familiarity update would bloat the archive")
+        if dst != "pov" and dst not in participants:
+            check(previous == "unaware" and new == "aware",
+                  "Absent target permits only first awareness, not acquaintance or downgrade")
         if new == "unaware":
             row = result["familiarity"].get(src, {})
             row.pop(dst, None)
