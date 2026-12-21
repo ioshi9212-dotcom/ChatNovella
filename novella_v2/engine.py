@@ -2340,8 +2340,7 @@ class Engine:
                          "A previously saved personal fact disappeared from " + filename)
                 for relation in old_turn.get("relations", []):
                     src, dst = relation["source"], relation["target"]
-                    need((src == "pov" or src in old_turn["participants"]) and
-                         (dst == "pov" or dst in old_turn["participants"]),
+                    need(relationship_store.participant_scope(relation, set(old_turn["participants"])),
                          "AUDIT_RELATION_PROVENANCE",
                          "Archived relationship update lacks involved participants")
                     if relation.get("evidence") is not None:
