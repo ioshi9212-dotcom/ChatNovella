@@ -132,6 +132,29 @@ class V3Test(unittest.TestCase):
             self.engine.commit(self.sid, data)
         self.assertEqual(err.exception.code, "EVENT_REQUIRED")
 
+    def test_indirect_awareness_is_directed_and_not_acquaintance(self):
+        from novella_v2 import relations
+        cast = {"dante", "edwin", "hana"}
+        initial = {"npc_to_pov": {}, "npc_to_npc": {}}
+        change = {"source": "dante", "target": "hana", "status": "aware",
+                  "reason": "POV showed Hana's photo to Dante."}
+        current = relations.update(initial, [change], cast, {"dante"},
+                                   "POV showed Hana's photo to Dante.")
+        self.assertEqual(current["familiarity"], {"dante": {"hana": "aware"}})
+        for bad in ({**change, "status": "acquainted"},
+                    {**change, "source": "hana", "target": "dante"},
+                    {**change, "target": "unknown"}):
+            with self.assertRaises(relations.RelationProblem):
+                relations.update(initial, [bad], cast, {"dante"})
+        acquainted = {"familiarity": {"dante": {"hana": "acquainted"}},
+                       "npc_to_pov": {}, "npc_to_npc": {}}
+        with self.assertRaises(relations.RelationProblem):
+            relations.update(acquainted, [change], cast, {"dante"})
+        feeling = {"source": "dante", "target": "hana", "metric": None,
+                   "value": "Доверие", "reason": "Знакомство"}
+        with self.assertRaises(relations.RelationProblem):
+            relations.update(acquainted, [feeling], cast, {"dante"})
+
     def test_sixty_turns_with_four_audits(self):
         checkpoint_15 = None
         for n in range(1, 61):
@@ -146,8 +169,23 @@ class V3Test(unittest.TestCase):
                 for owner in ("dante", "edwin")]
             data["events"] = [{"text": "Стало известно о находке " + str(n) + ".",
                                "participants": ["pov", "dante", "edwin"], "source": scene}]
+            if n == 1:
+                photo = " Акира показала Дантэ и Эдвину фотографию Ханы и назвала её имя."
+                data["narration"] += photo
+                data["events"].append({"text": "Акира показала фотографию Ханы.",
+                    "participants": ["pov", "dante", "edwin"], "source": photo.strip()})
+                data["relations"] = [{"source": owner, "target": "hana", "status": "aware",
+                                      "reason": "Акира показала фотографию и назвала Хану."}
+                                     for owner in ("dante", "edwin")]
+                data["knowledge"].extend({"owner": owner, "fact": "Знает имя Ханы и видел её фото.",
+                                          "source": photo.strip()}
+                                         for owner in ("dante", "edwin"))
             saved = self.engine.commit(self.sid, data)
             self.assertEqual(saved["turn"], n)
+            if n == 1:
+                rel = json.loads((self.path / "relationships.md").read_text())
+                self.assertEqual(rel["familiarity"]["dante"]["hana"], "aware")
+                self.assertNotIn("hana", rel["familiarity"])
             self.assertEqual(len([r for r in world if r["file"].startswith("history/")]), min(n-1, 3))
             if n % 15 == 0:
                 audit = self.engine.prepare(self.sid, "", [], "audit", "audit-" + str(n))
@@ -164,7 +202,7 @@ class V3Test(unittest.TestCase):
                                      for name in self.engine._checkpoint_names(self.path)}
         self.assertEqual(self.engine.status(self.sid)["turn"], 60)
         timeline = (self.path / "timeline.md").read_text()
-        self.assertEqual(timeline.count("Участники:"), 60)
+        self.assertEqual(timeline.count("Участники:"), 61)
         self.assertEqual((self.path / "novel.md").read_bytes(), self.original.encode())
         # Roll back across three completed audits, beyond the receipt cache.
         old = self.engine.status(self.sid)
@@ -176,7 +214,7 @@ class V3Test(unittest.TestCase):
             self.engine.rollback(self.sid, old["version"], "rollback-to:15", "Reader request")
         self.assertEqual(err.exception.code, "ROLLBACK_CHECKPOINT")
         self.assertEqual(self.engine.status(self.sid), old)
-        self.assertEqual((self.path / "timeline.md").read_text().count("Участники:"), 60)
+        self.assertEqual((self.path / "timeline.md").read_text().count("Участники:"), 61)
         cp.write_bytes(content)
         result = self.engine.rollback(self.sid, old["version"], "rollback-to:15", "Reader request")
         self.assertEqual(result["turn"], 15)
