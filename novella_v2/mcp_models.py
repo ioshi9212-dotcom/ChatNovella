@@ -88,6 +88,7 @@ class Actor(Model):
     position: Annotated[str, Field(max_length=240)]
     clothing: Annotated[str, Field(max_length=240)]
     footwear: Annotated[str, Field(max_length=240)]
+    hair: Annotated[str, Field(max_length=240)] = ""
     items: list[ShortText]
     physical: Annotated[str, Field(max_length=240)]
     unfinished: list[ShortText]

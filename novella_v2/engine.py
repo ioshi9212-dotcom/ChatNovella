@@ -176,9 +176,11 @@ def safe_rel(name: str) -> bool:
 
 
 def actor(value: Any) -> dict:
-    need(isinstance(value, dict) and set(value) == ACTOR_KEYS,
+    need(isinstance(value, dict) and ACTOR_KEYS <= set(value) <= ACTOR_KEYS | {"hair"},
          "ACTOR_FIELDS", "Physical actor state has fixed fields")
-    for key in ("position", "clothing", "footwear", "physical"):
+    for key in ("position", "clothing", "footwear", "physical", "hair"):
+        if key == "hair" and key not in value:
+            continue
         need(isinstance(value[key], str) and len(value[key]) <= 240,
              "ACTOR_TEXT", "Actor fields must be short text")
         need(not LEAK_RE.search(value[key]), "STATE_KNOWLEDGE_LEAK",
@@ -237,7 +239,7 @@ def validate_relations(value: Any, characters: set[str]) -> dict:
 
 
 def empty_actor() -> dict:
-    return {"position": "", "clothing": "", "footwear": "", "items": [],
+    return {"position": "", "clothing": "", "footwear": "", "hair": "", "items": [],
             "physical": "", "unfinished": []}
 
 
@@ -768,7 +770,8 @@ class Engine:
                 need(validated["rules"] == existing["rules"], "RELATION_RULE_IMMUTABLE",
                      "Opening edit cannot replace established relationship rules")
                 files["relationships.md"] = dump(validated)
-            new = {**meta, "version": meta["version"] + 1, "packet": None}
+            new = {**meta, "version": meta["version"] + 1, "packet": None,
+                   "opening_datetime": state["datetime"]}
             if "relationships.md" in files:
                 new["relationship_file_hash"] = digest(files["relationships.md"])
             self._write(path, meta, files, new)
@@ -964,6 +967,7 @@ class Engine:
             first_seen = self._first_seen(path, meta)
             state_text = self._read(path, "state.md")
             state = json.loads(state_text)
+            physical = continuity.load(path, state)["actors"]
             overview = story_hooks.director_brief(hooks, meta["turn"], first_seen,
                                                 state["datetime"])
             valid, priority = story_hooks.plan_ids(overview, arcs, windows)
@@ -996,7 +1000,11 @@ class Engine:
                                               "window_end": w["window_end"]}
                                              for w in windows if not w["tracked"]],
                 "cast": [
-                    {"id": c, "display": display.get(c, c)} for c in sorted(cast)
+                    {"id": c, "display": display.get(c, c),
+                     "last_seen": physical.get(c, {}).get("last_seen"),
+                     "last_location": physical.get(c, {}).get("location"),
+                     "open_hook_ids": [h["id"] for h in hooks if h["status"] != "closed" and c in h["participants"]]}
+                    for c in sorted(cast)
                 ], "open_arcs": arcs,
                 **overview,
                 "empty_ledger": not hooks,
@@ -1823,6 +1831,19 @@ class Engine:
                  "Load any entering character before writing")
             need(isinstance(data["narration"], str) and bool(data["narration"].strip())
                  and len(data["narration"]) <= 120_000, "SCENE_TEXT", "Invalid full scene")
+            cast = registered_cast | (set(proposals) & set(used))
+            before_state = json.loads(self._read(path, "state.md"))
+            validate_state(before_state, registered_cast, meta["turn"])
+            need(("state" in data) != ("state_patch" in data), "STATE_INPUT", "Supply exactly one of state or state_patch")
+            if "state_patch" in data:
+                need(packet.get("file_stream"), "STATE_INPUT", "State patches require file stream")
+                proposed = continuity.apply_patch(before_state, continuity.load(path, before_state), data["state_patch"], empty_actor, need)
+            else:
+                proposed = data["state"]
+            state = validate_state(proposed, cast, meta["turn"] + 1)
+            if packet.get("file_stream") and scene_preflight.is_formatted_builder(skin):
+                data = {**data, "narration": continuity.render_header(
+                    data["narration"], state, meta.get("opening_datetime"), need)}
             segments = (scene_segments(data["narration"], data.get("scene_segments"), used)
                         if packet.get("file_stream") or "scene_segments" in data else [])
             # Persist only proposals actually used in the final saved scene.
@@ -1837,16 +1858,6 @@ class Engine:
             need(all(witness_source(data["narration"], segments, name, row["established_text"])
                      for name, row in new_npcs.items()),
                  "CHARACTER_SOURCE", "New NPC card requires an exact excerpt from the final approved scene")
-            cast = registered_cast | set(new_npcs)
-            before_state = json.loads(self._read(path, "state.md"))
-            validate_state(before_state, registered_cast, meta["turn"])
-            need(("state" in data) != ("state_patch" in data), "STATE_INPUT", "Supply exactly one of state or state_patch")
-            if "state_patch" in data:
-                need(packet.get("file_stream"), "STATE_INPUT", "State patches require file stream")
-                proposed = continuity.apply_patch(before_state, continuity.load(path, before_state), data["state_patch"], empty_actor, need)
-            else:
-                proposed = data["state"]
-            state = validate_state(proposed, cast, meta["turn"] + 1)
             need((set(state["present"]) | set(state["remote"])) <= set(used),
                  "STATE_UNLOADED", "All present/remote characters must be loaded")
             # A loaded card or presence in an earlier scene is NOT proof

@@ -150,7 +150,7 @@ def start(engine, sid, reader_text, request_id):
         if index:
             docs.append(("locations/index.json", dump(index)))
         docs += [(f"history/{row['turn']}.json", dump(row)) for row in recent]
-        docs += [("director.json", dump(brief))]
+        docs += [("director.json", dump({k: v for k, v in brief.items() if k not in {"state", "open_arcs"}}))]
         p = {"id": secrets.token_hex(16), "kind": "turn", "version": meta["version"],
              "reader_text": reader_text, "request_id": request_id, "participants": [],
              "new_characters": {}, "story_plan": None, "director_version": meta["version"],
@@ -184,6 +184,8 @@ def participants(engine, sid, packet_id, request_id, ids, proposals=None, locati
         location_ids = location_ids or []
         need(isinstance(location_ids, list) and all(isinstance(x, str) for x in location_ids)
              and set(location_ids) <= known_locations, "UNKNOWN_LOCATION", "Select known location IDs")
+        current_label = json.loads(engine._read(path, "state.md"))["location"]
+        location_ids = sorted(set(location_ids) | {ident for ident, row in memory.get("locations", {}).items() if row["label"] == current_label})
         new_locations = set(location_ids) - set(p.get("location_ids", []))
         first = p["phase"] == "stream_world"
         if not first and not new and not new_locations:
