@@ -82,3 +82,7 @@ Rollback only on explicit reader request with current version and exact last
 saved request_id. Never create a replacement session or rewrite history.
 Rules govern mechanics; Skin Builder governs artistic writing. Do not expose
 service material as narration. Use actual complete rules on every turn.
+
+
+## Continuity extension
+For new sessions physical_evidence is required for each changed actor field (e.g. pov.clothing, adrian.items) and each NPC removed from present (adrian.exit). Values are exact excerpts from final narration, 3–500 characters. Do not include unchanged fields. Persistent last-seen actor snapshots survive leaving the scene. Read context/<id>.json immediately with that actor's card and knowledge. Relationships are directed slices rather than a full world matrix; one recent scene is loaded by default, retrieve older scenes only when needed. Final header must match final state, not opening state. Existing sessions without physical_memory.json remain on legacy physical validation. No server-side semantic proof is claimed.

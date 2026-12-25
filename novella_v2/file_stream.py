@@ -9,7 +9,7 @@ import shutil
 from .engine import (CHUNK_SIZE, LEGACY_MODE, EngineError, atomic, chunks, digest, dump,
                      need, validate_state, validate_relations, _recent_turns,
                      _seen_request, _archived_request, CHARACTER_RULE)
-from . import hooks as story_hooks, threads as open_threads, memory_views
+from . import hooks as story_hooks, threads as open_threads, memory_views, continuity
 
 
 def chunk_path(path, packet, index):
@@ -138,11 +138,11 @@ def start(engine, sid, reader_text, request_id):
         arcs = (engine._read(path, "open_threads.md") if (path / "open_threads.md").exists()
                 else open_threads.HEADER)
         story_hooks.validate_links(story_hooks.parse(ledger, cast), open_threads.parse(arcs))
-        recent = _recent_turns(path, 3)
+        recent = _recent_turns(path, 1)
         views = memory_views.load(engine, path)
         docs = [("rules.md", rules), ("timeline.md", memory_views.read(engine, path, "timeline.md", views)),
                 ("novel.md", novel), ("state.md", engine._read(path, "state.md")),
-                ("relationships.md", relations), ("open_threads.md", arcs), ("hooks.md", ledger)]
+                ("open_threads.md", arcs), ("hooks.md", ledger)]
         docs += [(f"history/{row['turn']}.json", dump(row)) for row in recent]
         docs += [("director.json", dump(brief))]
         p = {"id": secrets.token_hex(16), "kind": "turn", "version": meta["version"],
@@ -189,6 +189,9 @@ def participants(engine, sid, packet_id, request_id, ids, proposals=None):
              "Read every current full-text chunk before selecting additional participants")
         p["new_characters"].update(proposed)
         docs = []
+        state = json.loads(engine._read(path, "state.md"))
+        memory = continuity.load(path, state)
+        relations = json.loads(engine._read(path, "relationships.md"))
         views = memory_views.load(engine, path)
         if first:
             for name in ("characters/pov.md", "knowledge/pov.md"):
@@ -197,6 +200,7 @@ def participants(engine, sid, packet_id, request_id, ids, proposals=None):
                 if name == "characters/pov.md" and "pov" in meta.get("card_hashes", {}):
                     need(digest(text) == meta["card_hashes"]["pov"], "CANON_CHANGED", "POV card changed")
                 docs.append((name, text))
+            docs.append(("context/pov.json", dump({"physical": memory["actors"].get("pov"), "relations": continuity.relation_slice(relations, "pov")})))
         for name in sorted(new):
             card, knowledge = f"characters/{name}.md", f"knowledge/{name}.md"
             if name in p["new_characters"]:
@@ -207,6 +211,7 @@ def participants(engine, sid, packet_id, request_id, ids, proposals=None):
                 need(name not in meta.get("card_hashes", {}) or
                      digest(text) == meta["card_hashes"][name], "CANON_CHANGED", "NPC card changed")
                 docs += [(card, text), (knowledge, memory_views.read(engine, path, knowledge, views))]
+            docs.append((f"context/{name}.json", dump({"physical": memory["actors"].get(name), "relations": continuity.relation_slice(relations, name)})))
         p["participants"] = sorted(set(p["participants"]) | set(ids))
         p["source_signature"] = engine._source_signature(
             path, set(p["participants"]) - set(p["new_characters"]), "turn")

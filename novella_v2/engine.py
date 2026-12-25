@@ -24,7 +24,7 @@ from typing import Any
 from . import relations as relationship_store
 from . import threads as open_threads
 from . import hooks as story_hooks
-from . import scene_preflight
+from . import scene_preflight, continuity
 
 CHUNK_SIZE = 36_000  # Unicode code points, not UTF-8 bytes
 CONTEXT_MODE = "collector_then_director_v1"
@@ -171,7 +171,7 @@ def remove_character_file(path: Path, name: str) -> None:
 
 def safe_rel(name: str) -> bool:
     return (name in {"state.md", "relationships.md", "timeline.md", "history.jsonl",
-                     "system/audit.jsonl", "system/memory_views.json", "novel.md", "open_threads.md", "hooks.md"}
+                     "system/audit.jsonl", "system/memory_views.json", "novel.md", "open_threads.md", "hooks.md", "physical_memory.json"}
             or bool(re.fullmatch(r"(?:characters|knowledge)/[a-z][a-z0-9_]{1,49}\.md", name)))
 
 
@@ -662,6 +662,7 @@ class Engine:
             files = {"original.txt": original, "novel.md": novel,
                      "relationships.md": dump(candidate_relations),
                      "state.md": dump(empty_state()),
+                     "physical_memory.json": dump(continuity.seed(empty_state())),
                      "timeline.md": "# Хронология\n",
                      "open_threads.md": initial_open_threads,
                      "hooks.md": initial_hook_ledger,
@@ -728,7 +729,7 @@ class Engine:
             need(meta["turn"] == 0, "ALREADY_STARTED", "Opening is only editable before turn 1")
             cast = self._cast(path)
             state = validate_state(state, cast, 0)
-            files = {"state.md": dump(state)}
+            files = {"state.md": dump(state), "physical_memory.json": dump(continuity.seed(state))}
             if meta.get("relationship_file_hash"):
                 need(digest(self._read(path, "relationships.md")) ==
                      meta["relationship_file_hash"], "RELATION_FILE_CHANGED",
@@ -814,6 +815,8 @@ class Engine:
     @staticmethod
     def _source_signature(path: Path, relevant: set[str], kind: str) -> list[list]:
         names = ["novel.md", "state.md", "relationships.md", "timeline.md"]
+        if (path / "physical_memory.json").exists():
+            names.append("physical_memory.json")
         if (path / "system/memory_views.json").exists():
             names.append("system/memory_views.json")
         if (path / "open_threads.md").exists():
@@ -1707,7 +1710,7 @@ class Engine:
                     "knowledge", "events", "relations"}
         need(isinstance(data, dict) and required <= set(data) and
              set(data) <= required | {"chunk_hashes", "read_token", "scene_segments", "thread_updates", "hook_updates", "scene_access",
-                                       "new_character_evidence"},
+                                       "new_character_evidence", "physical_evidence"},
              "TURN_FIELDS", "Turn payload has fixed storage fields")
         req = data["request_id"]
         need(isinstance(req, str) and 1 <= len(req) <= 100, "REQUEST_ID", "Invalid request id")
@@ -1895,6 +1898,12 @@ class Engine:
                       "open_threads.md": before_threads,
                       "hooks.md": before_hooks}
             created_files = []
+            if packet.get("file_stream") and (path / "physical_memory.json").exists():
+                before["physical_memory.json"] = self._read(path, "physical_memory.json")
+                memory = continuity.load(path, before_state)
+                files["physical_memory.json"] = dump(continuity.advance(
+                    memory, before_state, state, data.get("physical_evidence"),
+                    data["narration"], segments, witness_source, need))
             if new_npcs:
                 old_novel = self._read(path, "novel.md")
                 need(not meta.get("novel_hash") or digest(old_novel) == meta["novel_hash"],

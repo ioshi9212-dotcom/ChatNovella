@@ -182,6 +182,7 @@ class Turn(Model):
     scene_access: list[SceneAccess] = Field(default_factory=list)
     scene_segments: list[SceneSegment] | None = None
     new_character_evidence: dict[str, Annotated[str, Field(min_length=8, max_length=4000)]] = Field(default_factory=dict)
+    physical_evidence: dict[str, Annotated[str, Field(min_length=3, max_length=500)]] = Field(default_factory=dict)
 
 
 class AuditReport(Model):
