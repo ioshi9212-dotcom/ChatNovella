@@ -77,6 +77,22 @@ class TestEngine(unittest.TestCase):
         self.assertIn("хоррор: высокий", (directory / "novel.md").read_text(encoding="utf-8"))
         self.assertFalse((directory / "characters/pov.md").exists())
 
+
+    def test_location_canon_is_verbatim_and_approval_checks_hash(self):
+        raw = "Мир.\nКухня: белый стол.\nАдриан: грубый.\n"
+        a, b = raw.index("Кухня"), raw.index("Адриан")
+        status = self.engine.create(raw, [
+            {"start": 0, "end": a, "target": "novel"},
+            {"start": a, "end": b, "target": "locations/kitchen"},
+            {"start": b, "end": len(raw), "target": "adrian"},
+        ], {"adrian": "Адриан"})
+        path = self.root / "storage" / status["session_id"]
+        self.assertEqual((path / "locations/kitchen.md").read_text(encoding="utf-8"), raw[a:b])
+        self.assertNotIn("белый стол", (path / "novel.md").read_text(encoding="utf-8"))
+        atomic(path / "locations/kitchen.md", "Подменённый интерьер")
+        with self.assertRaises(EngineError):
+            self.engine.approve(status["session_id"], status["version"], status["canon_hash"], "Подтверждаю")
+
     def test_unique_text_anchors_are_lossless(self):
         other = self.engine.create(self.original, [
             {"anchor": "Мир жестокий.", "target": "novel"},

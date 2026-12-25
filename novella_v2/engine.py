@@ -1885,6 +1885,8 @@ class Engine:
             need(set(used) <= present_during_turn | access_ids,
                  "PHANTOM_PARTICIPANT",
                  "A loaded character without actual scene access cannot gain knowledge or feelings")
+            if packet.get("file_stream") and before_state["datetime"]:
+                need(state["datetime"] is not None, "STATE_DATE", "Cannot erase established world time")
             if before_state["datetime"] and state["datetime"]:
                 try:
                     need(datetime.fromisoformat(state["datetime"]) >=
@@ -1951,10 +1953,10 @@ class Engine:
                 memory = continuity.load(path, before_state)
                 updated_memory = continuity.advance(
                     memory, before_state, state, data.get("physical_evidence"),
-                    data["narration"], segments, witness_source, need)
+                    data["narration"], segments, continuity.narrative_witness, need)
                 continuity.update_location(updated_memory, state, data.get("location_update"),
                     set(meta.get("location_hashes", {})), set(packet.get("location_ids", [])),
-                    data["narration"], segments, witness_source, need)
+                    data["narration"], segments, continuity.narrative_witness, need)
                 files["physical_memory.json"] = dump(updated_memory)
             else:
                 need(not data.get("location_update"), "LOCATION_MODE", "Persistent locations require a new file-stream session")

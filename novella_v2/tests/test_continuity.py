@@ -67,3 +67,9 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(patch["objects"], ["table"])
         patch = continuity.apply_patch(state, memory, {"location": "Street"}, empty_actor, need)
         self.assertEqual(patch["objects"], [])
+
+    def test_header_is_not_evidence(self):
+        text = "📖 Novel 👕 coat 🎒 keys\n\nShe sat down."
+        seg = [{"start": 0, "end": len(text), "participants": [], "pov_access": True}]
+        self.assertFalse(continuity.narrative_witness(text, seg, "pov", "coat"))
+        self.assertTrue(continuity.narrative_witness(text, seg, "pov", "She sat down."))

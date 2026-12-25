@@ -42,7 +42,8 @@ def advance(memory, before, proposed, evidence, narration, segments, witness, ne
     for ident in set(before["present"]) - set(proposed["present"]):
         token = ident + ".exit"
         quote = evidence.get(token)
-        need(isinstance(quote, str) and 3 <= len(quote) <= 500 and quote in narration,
+        need(isinstance(quote, str) and 3 <= len(quote) <= 500 and
+             (witness(narration, segments, "pov", quote) or witness(narration, segments, ident, quote)),
              "PHYSICAL_EVIDENCE", "Missing departure or scene transition: " + token)
         used.add(token)
     need(set(evidence) == used, "PHYSICAL_EVIDENCE", "Remove unused change evidence")
@@ -92,8 +93,10 @@ def update_location(memory, state, update, canonical_ids, loaded_ids, narration,
     locations = memory.setdefault("locations", {})
     matches = {ident for ident, row in locations.items() if row["label"] == state["location"]}
     if update is None:
-        need(not matches, "LOCATION_UPDATE", "Known permanent location requires location_update with its ID")
-        return
+        need(len(matches) <= 1, "LOCATION_LABEL", "Ambiguous stored location label")
+        if not matches:
+            return
+        update = {"id": next(iter(matches))}
     need(isinstance(update, dict) and set(update) <= {"id", "description", "source", "objects_source"}
          and isinstance(update.get("id"), str) and re.fullmatch(r"[a-z][a-z0-9_]{1,49}", update["id"]),
          "LOCATION_UPDATE", "Invalid permanent location update")
@@ -163,3 +166,15 @@ def render_header(narration, state, opening, need):
     replace_field(7, "Одежда: " + clothes + "; волосы: " + (pov.get("hair") or "не установлены"))
     replace_field(8, "Инвентарь: " + (", ".join(pov["items"]) or "нет записанных предметов"))
     return narration[:offsets[0]] + "".join(sections) + narration[end:]
+
+def narrative_witness(narration, segments, owner, source):
+    """Never accept a generated header as evidence for its own state."""
+    inventory = narration.find("🎒")
+    first = narration.find("📖")
+    end = narration.find("\n", inventory) if 0 <= first < inventory < 3500 else -1
+    body_start = end + 1 if end >= 0 else 0
+    if not segments:
+        return source in narration[body_start:]
+    return any(source in narration[max(body_start, row["start"]):row["end"]] and
+               (row["pov_access"] if owner == "pov" else owner in row["participants"])
+               for row in segments)
