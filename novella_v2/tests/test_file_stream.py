@@ -75,6 +75,28 @@ class FileStreamTest(unittest.TestCase):
         self.assertTrue(result["saved"])
         self.assertTrue(self.start()["already_committed_duplicate"])
 
+    def test_state_patch_persists_and_rolls_back(self):
+        import json
+        p = self.start()
+        self.read(p)
+        p = self.select(p, ["adrian"])
+        self.read(p)
+        p = self.seal(p)
+        token = self.read(p)[-1]["read_token"]
+        turn = self.turn(p, token)
+        turn.pop("state")
+        turn["narration"] = "Адриан надел пальто."
+        turn["state_patch"] = {"present": {"adrian": {"clothing": "пальто"}}}
+        with self.assertRaises(EngineError):
+            self.engine.commit(self.sid, turn)
+        turn["physical_evidence"] = {"adrian.clothing": turn["narration"]}
+        path = self.engine._dir(self.sid) / "physical_memory.json"
+        before = path.read_bytes()
+        result = self.engine.commit(self.sid, turn)
+        self.assertEqual(json.loads(path.read_bytes())["actors"]["adrian"]["actor"]["clothing"], "пальто")
+        self.engine.rollback(self.sid, result["version"], self.req, "Тест")
+        self.assertEqual(path.read_bytes(), before)
+
     def test_large_file_stream_restarts_only_missing_chunk(self):
         from novella_v2.engine import atomic
         path = self.engine._dir(self.sid)

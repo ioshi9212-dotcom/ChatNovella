@@ -196,7 +196,16 @@ class TestV2MCP(unittest.TestCase):
         turn["read_token"] = last["read_token"]
         turn["scene_segments"] = [{"start": "", "participants": ["adrian"], "pov_access": True}]
         turn["events"][0]["source"] = "Ключ спрятан в красной книге"
+        turn["narration"] = ("📖 Тест · 🗓️ День 1 · 19:00 📌 Библиотека · 🌤️ Ясно "
+                             "🎬 Разговор 👥 Адриан 👤 Героиня 👕 Платье 🎒 Ключ\n\n"
+                             + turn["narration"])
+        turn.pop("state")
+        turn["state_patch"] = {"pov": {"items": ["ключ"]}}
+        turn["physical_evidence"] = {"pov.items": "протянул ей свой ключ"}
         saved = self.tool("save_v2_turn", session_id=sid, turn=turn)
+        self.assertIn("🎒 Инвентарь: ключ", saved["narration"])
+        self.assertIn("📌 Тестовая библиотека", saved["narration"])
+        self.assertEqual(self.engine.history(sid)[0]["narration"], saved["narration"])
         self.assertTrue(saved["saved"])
         self.assertEqual(self.tool("save_v2_turn", session_id=sid, turn=turn)["turn"], 1)
 

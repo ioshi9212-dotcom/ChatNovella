@@ -1839,7 +1839,12 @@ class Engine:
                 need(packet.get("file_stream"), "STATE_INPUT", "State patches require file stream")
                 proposed = continuity.apply_patch(before_state, continuity.load(path, before_state), data["state_patch"], empty_actor, need)
             else:
-                proposed = data["state"]
+                proposed = deepcopy(data["state"])
+                if packet.get("file_stream") and isinstance(proposed, dict) and isinstance(proposed.get("pov"), dict) and isinstance(proposed.get("present"), dict):
+                    known = continuity.load(path, before_state)["actors"]
+                    for ident, row in {"pov": proposed["pov"], **proposed["present"]}.items():
+                        if isinstance(row, dict) and "hair" not in row:
+                            row["hair"] = known.get(ident, {}).get("actor", {}).get("hair", "")
             state = validate_state(proposed, cast, meta["turn"] + 1)
             if packet.get("file_stream") and scene_preflight.is_formatted_builder(skin):
                 data = {**data, "narration": continuity.render_header(

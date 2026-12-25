@@ -167,7 +167,10 @@ class TestStoryHooks(unittest.TestCase):
         self.assertEqual(brief["turn"], 0)
         self.assertEqual({x["id"] for x in brief["unresolved_hooks"]},
                          {"nathan_client", "seline_arrival"})
-        self.assertIn({"id": "seline", "display": "Селин"}, brief["cast"])
+        seline = next(row for row in brief["cast"] if row["id"] == "seline")
+        self.assertEqual(seline["display"], "Селин")
+        self.assertIsNone(seline["last_seen"])
+        self.assertEqual(seline["open_hook_ids"], ["seline_arrival"])
         self.assertEqual(len(brief["open_arcs"]), 1)
         self.assertEqual(len(brief["author_window_candidates"]), 1)
         self.assertEqual(brief["author_window_candidates"][0]["window_end"], 120)
