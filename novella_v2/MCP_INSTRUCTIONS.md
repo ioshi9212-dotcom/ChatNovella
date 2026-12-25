@@ -82,3 +82,13 @@ Rollback only on explicit reader request with current version and exact last
 saved request_id. Never create a replacement session or rewrite history.
 Rules govern mechanics; Skin Builder governs artistic writing. Do not expose
 service material as narration. Use actual complete rules on every turn.
+
+
+## Continuity extension
+For new sessions physical_evidence is required for each changed actor field (e.g. pov.clothing, adrian.items) and each NPC removed from present (adrian.exit). Values are exact excerpts from final narration, 3–500 characters. Do not include unchanged fields. Persistent last-seen actor snapshots survive leaving the scene. Read context/<id>.json immediately with that actor's card and knowledge. Relationships are directed slices rather than a full world matrix; one recent scene is loaded by default, retrieve older scenes only when needed. Final header must match final state, not opening state. Existing sessions without physical_memory.json remain on legacy physical validation. No server-side semantic proof is claimed.
+
+
+Use state_patch instead of state for new file-stream turns. Keys: datetime, location, pov (partial actor), present (ID to partial actor, including entrants), leave (explicit departing IDs), remote, objects, unfinished. Omitted values inherit; on place transition explicitly set objects and departures. Physical evidence still required. At creation use target locations/<id> for verbatim permanent location source ranges; include all in canon preview. Read locations/index.json and select needed location_ids via select_v2_file_participants before narration. On ending in a permanent location, location_update={id}; new recurring place adds description (literal scene text) and source; known changed objects require objects_source. Temporary places need no registry. Location descriptions are immutable; object changes are tracked separately. Do not set both state and state_patch.
+
+
+The server renders final date/time, location, clothing, footwear, hair and inventory in the authored header before committing. Keep all template markers in order; terminate inventory with a newline. Actor hair is optional for older records; patch it only when established. Publish returned narration verbatim after saved=true, never the input draft. Director cast includes last known scene/location and open hook IDs. Do not infer these are NPC knowledge. Current known location is automatically selected; select other needed location IDs explicitly.

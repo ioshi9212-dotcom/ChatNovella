@@ -57,13 +57,13 @@ class FileStreamTest(unittest.TestCase):
         self.read(p)
         p = self.select(p, ["adrian"])
         self.assertEqual([p["documents"][i]["file"] for i in p["unread_chunk_indices"]],
-                         ["characters/pov.md", "knowledge/pov.md",
-                          "characters/adrian.md", "knowledge/adrian.md"])
+                         ["characters/pov.md", "knowledge/pov.md", "context/pov.json",
+                          "characters/adrian.md", "knowledge/adrian.md", "context/adrian.json"])
         self.read(p)
         q = self.select(p, ["silas"])
         self.assertEqual(q["packet_id"], p["packet_id"])
         self.assertEqual([q["documents"][i]["file"] for i in q["unread_chunk_indices"]],
-                         ["characters/silas.md", "knowledge/silas.md"])
+                         ["characters/silas.md", "knowledge/silas.md", "context/silas.json"])
         self.read(q)
         q = self.seal(q)
         self.assertEqual(q["documents"][-1]["file"], "skin_builder.md")
@@ -74,6 +74,28 @@ class FileStreamTest(unittest.TestCase):
         result = self.engine.commit(self.sid, turn)
         self.assertTrue(result["saved"])
         self.assertTrue(self.start()["already_committed_duplicate"])
+
+    def test_state_patch_persists_and_rolls_back(self):
+        import json
+        p = self.start()
+        self.read(p)
+        p = self.select(p, ["adrian"])
+        self.read(p)
+        p = self.seal(p)
+        token = self.read(p)[-1]["read_token"]
+        turn = self.turn(p, token)
+        turn.pop("state")
+        turn["narration"] = "Адриан надел пальто."
+        turn["state_patch"] = {"present": {"adrian": {"clothing": "пальто"}}}
+        with self.assertRaises(EngineError):
+            self.engine.commit(self.sid, turn)
+        turn["physical_evidence"] = {"adrian.clothing": turn["narration"]}
+        path = self.engine._dir(self.sid) / "physical_memory.json"
+        before = path.read_bytes()
+        result = self.engine.commit(self.sid, turn)
+        self.assertEqual(json.loads(path.read_bytes())["actors"]["adrian"]["actor"]["clothing"], "пальто")
+        self.engine.rollback(self.sid, result["version"], self.req, "Тест")
+        self.assertEqual(path.read_bytes(), before)
 
     def test_large_file_stream_restarts_only_missing_chunk(self):
         from novella_v2.engine import atomic
@@ -193,7 +215,7 @@ class FileStreamTest(unittest.TestCase):
         token = self.read(sealed)[-1]["read_token"]
         reopened = self.select(sealed, ["silas"])
         self.assertEqual([reopened["documents"][i]["file"] for i in reopened["unread_chunk_indices"]],
-                         ["characters/silas.md", "knowledge/silas.md"])
+                         ["characters/silas.md", "knowledge/silas.md", "context/silas.json"])
         self.read(reopened)
         sealed = self.seal(reopened)
         new_token = self.read(sealed)[-1]["read_token"]

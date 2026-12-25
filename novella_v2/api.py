@@ -124,7 +124,7 @@ def start_file_turn(sid: str, body: dict):
 @app.post("/v2/novels/{sid}/file-turn/participants")
 def select_file_participants(sid: str, body: dict):
     return file_stream.participants(store, sid, body["packet_id"], body["request_id"],
-                                    body["participants"], body.get("new_characters"))
+                                    body["participants"], body.get("new_characters"), body.get("location_ids"))
 
 
 @app.post("/v2/novels/{sid}/file-turn/seal")

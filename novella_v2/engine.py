@@ -24,7 +24,7 @@ from typing import Any
 from . import relations as relationship_store
 from . import threads as open_threads
 from . import hooks as story_hooks
-from . import scene_preflight
+from . import scene_preflight, continuity
 
 CHUNK_SIZE = 36_000  # Unicode code points, not UTF-8 bytes
 CONTEXT_MODE = "collector_then_director_v1"
@@ -171,14 +171,16 @@ def remove_character_file(path: Path, name: str) -> None:
 
 def safe_rel(name: str) -> bool:
     return (name in {"state.md", "relationships.md", "timeline.md", "history.jsonl",
-                     "system/audit.jsonl", "system/memory_views.json", "novel.md", "open_threads.md", "hooks.md"}
+                     "system/audit.jsonl", "system/memory_views.json", "novel.md", "open_threads.md", "hooks.md", "physical_memory.json"}
             or bool(re.fullmatch(r"(?:characters|knowledge)/[a-z][a-z0-9_]{1,49}\.md", name)))
 
 
 def actor(value: Any) -> dict:
-    need(isinstance(value, dict) and set(value) == ACTOR_KEYS,
+    need(isinstance(value, dict) and ACTOR_KEYS <= set(value) <= ACTOR_KEYS | {"hair"},
          "ACTOR_FIELDS", "Physical actor state has fixed fields")
-    for key in ("position", "clothing", "footwear", "physical"):
+    for key in ("position", "clothing", "footwear", "physical", "hair"):
+        if key == "hair" and key not in value:
+            continue
         need(isinstance(value[key], str) and len(value[key]) <= 240,
              "ACTOR_TEXT", "Actor fields must be short text")
         need(not LEAK_RE.search(value[key]), "STATE_KNOWLEDGE_LEAK",
@@ -237,7 +239,7 @@ def validate_relations(value: Any, characters: set[str]) -> dict:
 
 
 def empty_actor() -> dict:
-    return {"position": "", "clothing": "", "footwear": "", "items": [],
+    return {"position": "", "clothing": "", "footwear": "", "hair": "", "items": [],
             "physical": "", "unfinished": []}
 
 
@@ -610,6 +612,10 @@ class Engine:
         partitions: dict[str, list[str]] = {"novel": [], "pov": []}
         for name in names:
             partitions[name] = []
+        for block in blocks:
+            target = block.get("target") if isinstance(block, dict) else None
+            if isinstance(target, str) and re.fullmatch(r"locations/[a-z][a-z0-9_]{1,49}", target):
+                partitions.setdefault(target, [])
         position = 0
         for block in blocks:
             need(isinstance(block, dict) and set(block) == {"start", "end", "target"},
@@ -662,6 +668,7 @@ class Engine:
             files = {"original.txt": original, "novel.md": novel,
                      "relationships.md": dump(candidate_relations),
                      "state.md": dump(empty_state()),
+                     "physical_memory.json": dump(continuity.seed(empty_state())),
                      "timeline.md": "# Хронология\n",
                      "open_threads.md": initial_open_threads,
                      "hooks.md": initial_hook_ledger,
@@ -670,10 +677,25 @@ class Engine:
                 files["characters/" + name + ".md"] = CHARACTER_RULE + "".join(partitions[name])
                 files["knowledge/" + name + ".md"] = "# Новые знания: " + name + "\n"
             files["knowledge/pov.md"] = "# Новые знания: pov\n"
+            locations = {target.split("/", 1)[1]: "".join(parts)
+                         for target, parts in partitions.items() if target.startswith("locations/")}
+            for ident, content in locations.items():
+                files["locations/" + ident + ".md"] = content
+            # Reconstruct by original segment order, preserving exact Unicode and whitespace.
+            cursor_by_target = {target: 0 for target in partitions}
+            reconstructed = []
+            joined = {target: "".join(parts) for target, parts in partitions.items()}
+            for block in blocks:
+                target = block["target"]
+                count = block["end"] - block["start"]
+                offset = cursor_by_target[target]
+                reconstructed.append(joined[target][offset:offset + count])
+                cursor_by_target[target] += count
+            need("".join(reconstructed) == original, "SOURCE_COVERAGE", "Canon reconstruction differs")
             for name, content in files.items():
                 atomic(tmp / name, content)
-            canon_hash = digest(novel + "\n" + "".join(
-                files["characters/" + name + ".md"] for name in sorted(names)))
+            canon_hash = digest(dump({name: digest(content) for name, content in files.items()
+                                      if name == "novel.md" or name.startswith(("characters/", "locations/"))}))
             meta = {"session_id": sid, "version": 1, "turn": 0, "approved": False,
                     "canon_hash": canon_hash, "original_hash": digest(original),
                     "novel_hash": digest(novel),
@@ -683,6 +705,7 @@ class Engine:
                     "first_seen": {},
                     "card_hashes": {name: digest(files["characters/" + name + ".md"])
                                     for name in set(names) | ({"pov"} if partitions["pov"] else set())},
+                    "location_hashes": {ident: digest(content) for ident, content in locations.items()},
                     "segments": deepcopy(blocks), "packet": None, "audit_due": 0,
                     "requests": {}, "last_undo": None}
             atomic(tmp / "system/meta.json", dump(meta))
@@ -716,6 +739,9 @@ class Engine:
             for name, checksum in meta["card_hashes"].items():
                 need(digest(self._read(path, "characters/" + name + ".md")) == checksum,
                      "CANON_CHANGED", "A character card changed before approval")
+            for ident, checksum in meta.get("location_hashes", {}).items():
+                need(digest(self._read(path, "locations/" + ident + ".md")) == checksum,
+                     "CANON_CHANGED", "A location changed before approval")
             new = {**meta, "approved": True, "version": meta["version"] + 1,
                    "approval": confirmation}
             self._write(path, meta, {}, new)
@@ -728,7 +754,7 @@ class Engine:
             need(meta["turn"] == 0, "ALREADY_STARTED", "Opening is only editable before turn 1")
             cast = self._cast(path)
             state = validate_state(state, cast, 0)
-            files = {"state.md": dump(state)}
+            files = {"state.md": dump(state), "physical_memory.json": dump(continuity.seed(state))}
             if meta.get("relationship_file_hash"):
                 need(digest(self._read(path, "relationships.md")) ==
                      meta["relationship_file_hash"], "RELATION_FILE_CHANGED",
@@ -744,7 +770,8 @@ class Engine:
                 need(validated["rules"] == existing["rules"], "RELATION_RULE_IMMUTABLE",
                      "Opening edit cannot replace established relationship rules")
                 files["relationships.md"] = dump(validated)
-            new = {**meta, "version": meta["version"] + 1, "packet": None}
+            new = {**meta, "version": meta["version"] + 1, "packet": None,
+                   "opening_datetime": state["datetime"]}
             if "relationships.md" in files:
                 new["relationship_file_hash"] = digest(files["relationships.md"])
             self._write(path, meta, files, new)
@@ -814,6 +841,8 @@ class Engine:
     @staticmethod
     def _source_signature(path: Path, relevant: set[str], kind: str) -> list[list]:
         names = ["novel.md", "state.md", "relationships.md", "timeline.md"]
+        if (path / "physical_memory.json").exists():
+            names.append("physical_memory.json")
         if (path / "system/memory_views.json").exists():
             names.append("system/memory_views.json")
         if (path / "open_threads.md").exists():
@@ -822,6 +851,7 @@ class Engine:
             names.append("hooks.md")
         if kind == "canon":
             names.append("original.txt")
+        names.extend("locations/" + p.name for p in sorted((path / "locations").glob("*.md")))
         for name in sorted(relevant):
             names.extend(("characters/" + name + ".md", "knowledge/" + name + ".md"))
         names.append("knowledge/pov.md")
@@ -937,6 +967,7 @@ class Engine:
             first_seen = self._first_seen(path, meta)
             state_text = self._read(path, "state.md")
             state = json.loads(state_text)
+            physical = continuity.load(path, state)["actors"]
             overview = story_hooks.director_brief(hooks, meta["turn"], first_seen,
                                                 state["datetime"])
             valid, priority = story_hooks.plan_ids(overview, arcs, windows)
@@ -969,7 +1000,11 @@ class Engine:
                                               "window_end": w["window_end"]}
                                              for w in windows if not w["tracked"]],
                 "cast": [
-                    {"id": c, "display": display.get(c, c)} for c in sorted(cast)
+                    {"id": c, "display": display.get(c, c),
+                     "last_seen": physical.get(c, {}).get("last_seen"),
+                     "last_location": physical.get(c, {}).get("location"),
+                     "open_hook_ids": [h["id"] for h in hooks if h["status"] != "closed" and c in h["participants"]]}
+                    for c in sorted(cast)
                 ], "open_arcs": arcs,
                 **overview,
                 "empty_ledger": not hooks,
@@ -1209,6 +1244,13 @@ class Engine:
                              if (path / "open_threads.md").exists() else open_threads.HEADER),
                           "hooks.md": (self._read(path, "hooks.md")
                               if (path / "hooks.md").exists() else story_hooks.HEADER)}
+            for ident, checksum in meta.get("location_hashes", {}).items():
+                filename = "locations/" + ident + ".md"
+                text = self._read(path, filename)
+                need(digest(text) == checksum, "CANON_CHANGED", "Author location changed")
+                files[filename] = text
+            if kind == "audit" and (path / "physical_memory.json").exists():
+                files["physical_memory.json"] = self._read(path, "physical_memory.json")
             # Normalize legacy two-section relationships for a safe transition.
             # New files always include a short rule and directed familiarity.
             normalized_rel = validate_relations(
@@ -1703,11 +1745,11 @@ class Engine:
 
     def commit(self, sid: str, data: dict) -> dict:
         required = {"request_id", "expected_version", "packet_id",
-                    "reader_text", "narration", "participants", "state",
+                    "reader_text", "narration", "participants",
                     "knowledge", "events", "relations"}
         need(isinstance(data, dict) and required <= set(data) and
              set(data) <= required | {"chunk_hashes", "read_token", "scene_segments", "thread_updates", "hook_updates", "scene_access",
-                                       "new_character_evidence"},
+                                       "new_character_evidence", "physical_evidence", "state", "state_patch", "location_update"},
              "TURN_FIELDS", "Turn payload has fixed storage fields")
         req = data["request_id"]
         need(isinstance(req, str) and 1 <= len(req) <= 100, "REQUEST_ID", "Invalid request id")
@@ -1789,6 +1831,24 @@ class Engine:
                  "Load any entering character before writing")
             need(isinstance(data["narration"], str) and bool(data["narration"].strip())
                  and len(data["narration"]) <= 120_000, "SCENE_TEXT", "Invalid full scene")
+            cast = registered_cast | (set(proposals) & set(used))
+            before_state = json.loads(self._read(path, "state.md"))
+            validate_state(before_state, registered_cast, meta["turn"])
+            need(("state" in data) != ("state_patch" in data), "STATE_INPUT", "Supply exactly one of state or state_patch")
+            if "state_patch" in data:
+                need(packet.get("file_stream"), "STATE_INPUT", "State patches require file stream")
+                proposed = continuity.apply_patch(before_state, continuity.load(path, before_state), data["state_patch"], empty_actor, need)
+            else:
+                proposed = deepcopy(data["state"])
+                if packet.get("file_stream") and isinstance(proposed, dict) and isinstance(proposed.get("pov"), dict) and isinstance(proposed.get("present"), dict):
+                    known = continuity.load(path, before_state)["actors"]
+                    for ident, row in {"pov": proposed["pov"], **proposed["present"]}.items():
+                        if isinstance(row, dict) and "hair" not in row:
+                            row["hair"] = known.get(ident, {}).get("actor", {}).get("hair", "")
+            state = validate_state(proposed, cast, meta["turn"] + 1)
+            if packet.get("file_stream") and scene_preflight.is_formatted_builder(skin):
+                data = {**data, "narration": continuity.render_header(
+                    data["narration"], state, meta.get("opening_datetime"), need)}
             segments = (scene_segments(data["narration"], data.get("scene_segments"), used)
                         if packet.get("file_stream") or "scene_segments" in data else [])
             # Persist only proposals actually used in the final saved scene.
@@ -1803,12 +1863,8 @@ class Engine:
             need(all(witness_source(data["narration"], segments, name, row["established_text"])
                      for name, row in new_npcs.items()),
                  "CHARACTER_SOURCE", "New NPC card requires an exact excerpt from the final approved scene")
-            cast = registered_cast | set(new_npcs)
-            state = validate_state(data["state"], cast, meta["turn"] + 1)
             need((set(state["present"]) | set(state["remote"])) <= set(used),
                  "STATE_UNLOADED", "All present/remote characters must be loaded")
-            before_state = json.loads(self._read(path, "state.md"))
-            validate_state(before_state, registered_cast, meta["turn"])
             # A loaded card or presence in an earlier scene is NOT proof
             # of witnessing this one: the new turn may jump in time/place.
             # Anyone who left by the final state needs a literal witness
@@ -1834,6 +1890,8 @@ class Engine:
             need(set(used) <= present_during_turn | access_ids,
                  "PHANTOM_PARTICIPANT",
                  "A loaded character without actual scene access cannot gain knowledge or feelings")
+            if packet.get("file_stream") and before_state["datetime"]:
+                need(state["datetime"] is not None, "STATE_DATE", "Cannot erase established world time")
             if before_state["datetime"] and state["datetime"]:
                 try:
                     need(datetime.fromisoformat(state["datetime"]) >=
@@ -1895,6 +1953,18 @@ class Engine:
                       "open_threads.md": before_threads,
                       "hooks.md": before_hooks}
             created_files = []
+            if packet.get("file_stream") and (path / "physical_memory.json").exists():
+                before["physical_memory.json"] = self._read(path, "physical_memory.json")
+                memory = continuity.load(path, before_state)
+                updated_memory = continuity.advance(
+                    memory, before_state, state, data.get("physical_evidence"),
+                    data["narration"], segments, continuity.narrative_witness, need)
+                continuity.update_location(updated_memory, state, data.get("location_update"),
+                    set(meta.get("location_hashes", {})), set(packet.get("location_ids", [])),
+                    data["narration"], segments, continuity.narrative_witness, need)
+                files["physical_memory.json"] = dump(updated_memory)
+            else:
+                need(not data.get("location_update"), "LOCATION_MODE", "Persistent locations require a new file-stream session")
             if new_npcs:
                 old_novel = self._read(path, "novel.md")
                 need(not meta.get("novel_hash") or digest(old_novel) == meta["novel_hash"],

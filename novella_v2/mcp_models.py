@@ -88,6 +88,7 @@ class Actor(Model):
     position: Annotated[str, Field(max_length=240)]
     clothing: Annotated[str, Field(max_length=240)]
     footwear: Annotated[str, Field(max_length=240)]
+    hair: Annotated[str, Field(max_length=240)] = ""
     items: list[ShortText]
     physical: Annotated[str, Field(max_length=240)]
     unfinished: list[ShortText]
@@ -173,7 +174,9 @@ class Turn(Model):
     reader_text: str
     narration: Annotated[str, Field(min_length=1, max_length=120_000)]
     participants: list[str]
-    state: State
+    state: State | None = None
+    state_patch: dict | None = None
+    location_update: dict | None = None
     knowledge: list[Knowledge]
     events: list[Event]
     relations: list[FamiliarityChange | FeelingChange]
@@ -182,6 +185,7 @@ class Turn(Model):
     scene_access: list[SceneAccess] = Field(default_factory=list)
     scene_segments: list[SceneSegment] | None = None
     new_character_evidence: dict[str, Annotated[str, Field(min_length=8, max_length=4000)]] = Field(default_factory=dict)
+    physical_evidence: dict[str, Annotated[str, Field(min_length=3, max_length=500)]] = Field(default_factory=dict)
 
 
 class AuditReport(Model):

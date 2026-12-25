@@ -9,7 +9,7 @@ import shutil
 from .engine import (CHUNK_SIZE, LEGACY_MODE, EngineError, atomic, chunks, digest, dump,
                      need, validate_state, validate_relations, _recent_turns,
                      _seen_request, _archived_request, CHARACTER_RULE)
-from . import hooks as story_hooks, threads as open_threads, memory_views
+from . import hooks as story_hooks, threads as open_threads, memory_views, continuity
 
 
 def chunk_path(path, packet, index):
@@ -138,13 +138,19 @@ def start(engine, sid, reader_text, request_id):
         arcs = (engine._read(path, "open_threads.md") if (path / "open_threads.md").exists()
                 else open_threads.HEADER)
         story_hooks.validate_links(story_hooks.parse(ledger, cast), open_threads.parse(arcs))
-        recent = _recent_turns(path, 3)
+        recent = _recent_turns(path, 1)
         views = memory_views.load(engine, path)
         docs = [("rules.md", rules), ("timeline.md", memory_views.read(engine, path, "timeline.md", views)),
                 ("novel.md", novel), ("state.md", engine._read(path, "state.md")),
-                ("relationships.md", relations), ("open_threads.md", arcs), ("hooks.md", ledger)]
+                ("open_threads.md", arcs), ("hooks.md", ledger)]
+        memory = continuity.load(path, state)
+        index = {ident: {"label": row["label"]} for ident, row in memory.get("locations", {}).items()}
+        for ident in meta.get("location_hashes", {}):
+            index.setdefault(ident, {"label": ident})
+        if index:
+            docs.append(("locations/index.json", dump(index)))
         docs += [(f"history/{row['turn']}.json", dump(row)) for row in recent]
-        docs += [("director.json", dump(brief))]
+        docs += [("director.json", dump({k: v for k, v in brief.items() if k not in {"state", "open_arcs"}}))]
         p = {"id": secrets.token_hex(16), "kind": "turn", "version": meta["version"],
              "reader_text": reader_text, "request_id": request_id, "participants": [],
              "new_characters": {}, "story_plan": None, "director_version": meta["version"],
@@ -158,7 +164,7 @@ def start(engine, sid, reader_text, request_id):
         return _manifest(engine, p, meta)
 
 
-def participants(engine, sid, packet_id, request_id, ids, proposals=None):
+def participants(engine, sid, packet_id, request_id, ids, proposals=None, location_ids=None):
     with engine._locked(sid) as (path, meta):
         p = _check(engine, path, meta, packet_id, request_id)
         need(p["phase"] in ("stream_world", "stream_characters", "stream_skin"),
@@ -173,8 +179,16 @@ def participants(engine, sid, packet_id, request_id, ids, proposals=None):
             need(name not in p["new_characters"] or p["new_characters"][name] == row,
                  "CHARACTER_PROPOSALS", "Do not change staged proposal")
         new = set(ids) - set(p["participants"])
+        memory = continuity.load(path, json.loads(engine._read(path, "state.md")))
+        known_locations = set(meta.get("location_hashes", {})) | set(memory.get("locations", {}))
+        location_ids = location_ids or []
+        need(isinstance(location_ids, list) and all(isinstance(x, str) for x in location_ids)
+             and set(location_ids) <= known_locations, "UNKNOWN_LOCATION", "Select known location IDs")
+        current_label = json.loads(engine._read(path, "state.md"))["location"]
+        location_ids = sorted(set(location_ids) | {ident for ident, row in memory.get("locations", {}).items() if row["label"] == current_label})
+        new_locations = set(location_ids) - set(p.get("location_ids", []))
         first = p["phase"] == "stream_world"
-        if not first and not new:
+        if not first and not new and not new_locations:
             return _manifest(engine, p, meta, True)
         if p["phase"] == "stream_skin":
             # Discard only the artistic tail; preserve all world and previous NPC reads.
@@ -189,6 +203,9 @@ def participants(engine, sid, packet_id, request_id, ids, proposals=None):
              "Read every current full-text chunk before selecting additional participants")
         p["new_characters"].update(proposed)
         docs = []
+        state = json.loads(engine._read(path, "state.md"))
+        memory = continuity.load(path, state)
+        relations = json.loads(engine._read(path, "relationships.md"))
         views = memory_views.load(engine, path)
         if first:
             for name in ("characters/pov.md", "knowledge/pov.md"):
@@ -197,6 +214,7 @@ def participants(engine, sid, packet_id, request_id, ids, proposals=None):
                 if name == "characters/pov.md" and "pov" in meta.get("card_hashes", {}):
                     need(digest(text) == meta["card_hashes"]["pov"], "CANON_CHANGED", "POV card changed")
                 docs.append((name, text))
+            docs.append(("context/pov.json", dump({"physical": memory["actors"].get("pov"), "relations": continuity.relation_slice(relations, "pov")})))
         for name in sorted(new):
             card, knowledge = f"characters/{name}.md", f"knowledge/{name}.md"
             if name in p["new_characters"]:
@@ -207,6 +225,16 @@ def participants(engine, sid, packet_id, request_id, ids, proposals=None):
                 need(name not in meta.get("card_hashes", {}) or
                      digest(text) == meta["card_hashes"][name], "CANON_CHANGED", "NPC card changed")
                 docs += [(card, text), (knowledge, memory_views.read(engine, path, knowledge, views))]
+            docs.append((f"context/{name}.json", dump({"physical": memory["actors"].get(name), "relations": continuity.relation_slice(relations, name)})))
+        for ident in sorted(new_locations):
+            if ident in meta.get("location_hashes", {}):
+                filename = "locations/" + ident + ".md"
+                content = engine._read(path, filename)
+                need(digest(content) == meta["location_hashes"][ident], "CANON_CHANGED", "Author location changed")
+                docs.append((filename, content))
+            if ident in memory.get("locations", {}):
+                docs.append(("locations/" + ident + ".state.json", dump(memory["locations"][ident])))
+        p["location_ids"] = sorted(set(p.get("location_ids", [])) | set(location_ids))
         p["participants"] = sorted(set(p["participants"]) | set(ids))
         p["source_signature"] = engine._source_signature(
             path, set(p["participants"]) - set(p["new_characters"]), "turn")

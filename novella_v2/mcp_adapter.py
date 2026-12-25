@@ -171,6 +171,7 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
     async def select_v2_file_participants(
         session_id: SessionId, packet_id: str, request_id: RequestId,
         participants: list[str], new_characters: list[NewCharacterProposal] | None = None,
+        location_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         """After full world reading, select possible participants of the NEW scene.
         Read POV plus complete cards and knowledge. Add other NPCs with this same tool;
@@ -178,7 +179,8 @@ def build_mcp(engine: Callable[[], Engine]) -> FastMCP:
         try:
             return await run_in_threadpool(file_stream.participants, engine(), session_id,
                 packet_id, request_id, participants,
-                [row.model_dump() for row in new_characters] if new_characters is not None else None)
+                [row.model_dump() for row in new_characters] if new_characters is not None else None,
+                location_ids)
         except EngineError as exc:
             raise ToolError(f"{exc.code}: {exc}") from None
         except (HookProblem, ThreadProblem, ValueError, TypeError, KeyError) as exc:
