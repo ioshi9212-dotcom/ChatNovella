@@ -52,3 +52,66 @@ def relation_slice(relations, ident):
             "npc_to_pov": relations.get("npc_to_pov", {}).get(ident, {}) if ident != "pov" else relations.get("npc_to_pov", {}),
             "npc_to_npc_out": relations.get("npc_to_npc", {}).get(ident, {}),
             "npc_to_npc_in": {k: v[ident] for k, v in relations.get("npc_to_npc", {}).items() if ident in v}}
+
+def apply_patch(before, memory, patch, empty_actor, need):
+    need(isinstance(patch, dict) and set(patch) <= {
+        "datetime", "location", "pov", "present", "leave", "remote", "objects", "unfinished"
+    }, "STATE_PATCH", "Unknown state patch field")
+    out = deepcopy(before)
+    out["turn"] += 1
+    for key in ("datetime", "location", "remote", "objects", "unfinished"):
+        if key in patch:
+            out[key] = deepcopy(patch[key])
+    def merge(base, changes):
+        need(isinstance(changes, dict) and set(changes) <= set(base),
+             "STATE_PATCH", "Unknown actor patch field")
+        return {**deepcopy(base), **deepcopy(changes)}
+    if "pov" in patch:
+        out["pov"] = merge(out["pov"], patch["pov"])
+    updates, leave = patch.get("present", {}), patch.get("leave", [])
+    need(isinstance(updates, dict) and isinstance(leave, list)
+         and all(isinstance(x, str) for x in leave) and len(leave) == len(set(leave))
+         and set(leave) <= set(out["present"]) and not set(leave) & set(updates),
+         "STATE_PATCH", "Invalid explicit departures")
+    for ident in leave:
+        del out["present"][ident]
+    for ident, changes in updates.items():
+        previous = memory["actors"].get(ident, {}).get("actor", empty_actor())
+        out["present"][ident] = merge(out["present"].get(ident, previous), changes)
+    return out
+
+def update_location(memory, state, update, canonical_ids, loaded_ids, narration, segments, witness, need):
+    import re
+    locations = memory.setdefault("locations", {})
+    matches = {ident for ident, row in locations.items() if row["label"] == state["location"]}
+    if update is None:
+        need(not matches, "LOCATION_UPDATE", "Known permanent location requires location_update with its ID")
+        return
+    need(isinstance(update, dict) and set(update) <= {"id", "description", "source", "objects_source"}
+         and isinstance(update.get("id"), str) and re.fullmatch(r"[a-z][a-z0-9_]{1,49}", update["id"]),
+         "LOCATION_UPDATE", "Invalid permanent location update")
+    ident = update["id"]
+    old = locations.get(ident)
+    known = old is not None or ident in canonical_ids
+    need(not matches or matches == {ident}, "LOCATION_UPDATE", "Use existing ID for this location")
+    need(not known or ident in loaded_ids, "LOCATION_UNLOADED", "Read known location before writing")
+    def check_quote(key):
+        quote = update.get(key)
+        need(isinstance(quote, str) and 3 <= len(quote) <= 500 and
+             witness(narration, segments, "pov", quote),
+             "LOCATION_EVIDENCE", "Missing accessible location evidence: " + key)
+    description = update.get("description")
+    if known:
+        need(description is None, "LOCATION_IMMUTABLE", "Do not rewrite established permanent description")
+    else:
+        need(isinstance(description, str) and 1 <= len(description) <= 12000,
+             "LOCATION_UPDATE", "New recurring location needs an established description")
+        check_quote("source")
+        need(description in narration, "LOCATION_EVIDENCE", "New location description must be literal scene text")
+    if old:
+        need(old["label"] == state["location"], "LOCATION_LABEL", "Use stable location label")
+        if old["objects"] != state["objects"]:
+            check_quote("objects_source")
+    locations[ident] = {"label": state["location"],
+                        "description": old["description"] if old else (description or ""),
+                        "objects": deepcopy(state["objects"])}

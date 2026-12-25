@@ -57,13 +57,13 @@ class FileStreamTest(unittest.TestCase):
         self.read(p)
         p = self.select(p, ["adrian"])
         self.assertEqual([p["documents"][i]["file"] for i in p["unread_chunk_indices"]],
-                         ["characters/pov.md", "knowledge/pov.md",
-                          "characters/adrian.md", "knowledge/adrian.md"])
+                         ["characters/pov.md", "knowledge/pov.md", "context/pov.json",
+                          "characters/adrian.md", "knowledge/adrian.md", "context/adrian.json"])
         self.read(p)
         q = self.select(p, ["silas"])
         self.assertEqual(q["packet_id"], p["packet_id"])
         self.assertEqual([q["documents"][i]["file"] for i in q["unread_chunk_indices"]],
-                         ["characters/silas.md", "knowledge/silas.md"])
+                         ["characters/silas.md", "knowledge/silas.md", "context/silas.json"])
         self.read(q)
         q = self.seal(q)
         self.assertEqual(q["documents"][-1]["file"], "skin_builder.md")
@@ -193,7 +193,7 @@ class FileStreamTest(unittest.TestCase):
         token = self.read(sealed)[-1]["read_token"]
         reopened = self.select(sealed, ["silas"])
         self.assertEqual([reopened["documents"][i]["file"] for i in reopened["unread_chunk_indices"]],
-                         ["characters/silas.md", "knowledge/silas.md"])
+                         ["characters/silas.md", "knowledge/silas.md", "context/silas.json"])
         self.read(reopened)
         sealed = self.seal(reopened)
         new_token = self.read(sealed)[-1]["read_token"]

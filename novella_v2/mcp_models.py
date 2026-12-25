@@ -173,7 +173,9 @@ class Turn(Model):
     reader_text: str
     narration: Annotated[str, Field(min_length=1, max_length=120_000)]
     participants: list[str]
-    state: State
+    state: State | None = None
+    state_patch: dict | None = None
+    location_update: dict | None = None
     knowledge: list[Knowledge]
     events: list[Event]
     relations: list[FamiliarityChange | FeelingChange]

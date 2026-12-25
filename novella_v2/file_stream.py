@@ -143,6 +143,12 @@ def start(engine, sid, reader_text, request_id):
         docs = [("rules.md", rules), ("timeline.md", memory_views.read(engine, path, "timeline.md", views)),
                 ("novel.md", novel), ("state.md", engine._read(path, "state.md")),
                 ("open_threads.md", arcs), ("hooks.md", ledger)]
+        memory = continuity.load(path, state)
+        index = {ident: {"label": row["label"]} for ident, row in memory.get("locations", {}).items()}
+        for ident in meta.get("location_hashes", {}):
+            index.setdefault(ident, {"label": ident})
+        if index:
+            docs.append(("locations/index.json", dump(index)))
         docs += [(f"history/{row['turn']}.json", dump(row)) for row in recent]
         docs += [("director.json", dump(brief))]
         p = {"id": secrets.token_hex(16), "kind": "turn", "version": meta["version"],
@@ -158,7 +164,7 @@ def start(engine, sid, reader_text, request_id):
         return _manifest(engine, p, meta)
 
 
-def participants(engine, sid, packet_id, request_id, ids, proposals=None):
+def participants(engine, sid, packet_id, request_id, ids, proposals=None, location_ids=None):
     with engine._locked(sid) as (path, meta):
         p = _check(engine, path, meta, packet_id, request_id)
         need(p["phase"] in ("stream_world", "stream_characters", "stream_skin"),
@@ -173,8 +179,14 @@ def participants(engine, sid, packet_id, request_id, ids, proposals=None):
             need(name not in p["new_characters"] or p["new_characters"][name] == row,
                  "CHARACTER_PROPOSALS", "Do not change staged proposal")
         new = set(ids) - set(p["participants"])
+        memory = continuity.load(path, json.loads(engine._read(path, "state.md")))
+        known_locations = set(meta.get("location_hashes", {})) | set(memory.get("locations", {}))
+        location_ids = location_ids or []
+        need(isinstance(location_ids, list) and all(isinstance(x, str) for x in location_ids)
+             and set(location_ids) <= known_locations, "UNKNOWN_LOCATION", "Select known location IDs")
+        new_locations = set(location_ids) - set(p.get("location_ids", []))
         first = p["phase"] == "stream_world"
-        if not first and not new:
+        if not first and not new and not new_locations:
             return _manifest(engine, p, meta, True)
         if p["phase"] == "stream_skin":
             # Discard only the artistic tail; preserve all world and previous NPC reads.
@@ -212,6 +224,15 @@ def participants(engine, sid, packet_id, request_id, ids, proposals=None):
                      digest(text) == meta["card_hashes"][name], "CANON_CHANGED", "NPC card changed")
                 docs += [(card, text), (knowledge, memory_views.read(engine, path, knowledge, views))]
             docs.append((f"context/{name}.json", dump({"physical": memory["actors"].get(name), "relations": continuity.relation_slice(relations, name)})))
+        for ident in sorted(new_locations):
+            if ident in meta.get("location_hashes", {}):
+                filename = "locations/" + ident + ".md"
+                content = engine._read(path, filename)
+                need(digest(content) == meta["location_hashes"][ident], "CANON_CHANGED", "Author location changed")
+                docs.append((filename, content))
+            if ident in memory.get("locations", {}):
+                docs.append(("locations/" + ident + ".state.json", dump(memory["locations"][ident])))
+        p["location_ids"] = sorted(set(p.get("location_ids", [])) | set(location_ids))
         p["participants"] = sorted(set(p["participants"]) | set(ids))
         p["source_signature"] = engine._source_signature(
             path, set(p["participants"]) - set(p["new_characters"]), "turn")
